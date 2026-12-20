@@ -33,7 +33,7 @@ async fn main() {
     if std::env::args().any(|a| a == "--healthcheck") {
         std::process::exit(run_healthcheck());
     }
-    dotenvy::dotenv().ok();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
