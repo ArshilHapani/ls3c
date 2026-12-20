@@ -29,6 +29,20 @@
 - **Mobile-First Dark PWA:** Responsive **Grid**, **Compact**, and **List** views, URL state preservation (`?bucket=...&prefix=...`), in-folder filter, inline text/PDF/media preview, iOS Safari *Add to Home Screen* support, and a full-screen image lightbox with compressed `w=1200` preview (+ **Original** toggle), swipe/keyboard navigation, pinch-to-zoom, and Web Share / download.
 - **Optional Write Mode:** Set `READ_ONLY=false` to enable file uploads and object deletion directly from the UI.
 
+## Screenshots
+
+**Files Grid & Thumbnails**
+
+![Files](static/screenshots/Files.png)
+
+**Folder Navigation**
+
+![Folders](static/screenshots/Folders.png)
+
+**Sign In**
+
+![Login](static/screenshots/Login.png)
+
 ---
 
 ## Installation & Quick Start
