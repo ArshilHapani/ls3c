@@ -1,0 +1,14 @@
+services:
+  ls3c:
+    build: .
+    container_name: ls3c
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    mem_limit: 256m
+    cpus: 1.0
+    read_only: true
+    security_opt:
+      - no-new-privileges:true

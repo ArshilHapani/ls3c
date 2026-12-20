@@ -1,0 +1,315 @@
+use std::net::SocketAddr;
+
+use crate::error::AppError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CookieSecure {
+    Auto,
+    True,
+    False,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    pub enabled: bool,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub password_hash: Option<String>,
+    pub session_secret: Vec<u8>,
+    pub session_ttl_days: u64,
+    pub cookie_secure: CookieSecure,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub bind_addr: SocketAddr,
+    pub app_title: String,
+    pub s3_endpoint: Option<String>,
+    pub s3_region: String,
+    pub s3_access_key: Option<String>,
+    pub s3_access_secret: Option<String>,
+    pub s3_force_path_style: bool,
+    pub read_only: bool,
+    pub thumb_concurrency: usize,
+    pub auth: AuthConfig,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, AppError> {
+        let dotenv = load_dotenv_file(".env");
+        Self::from_lookup(|key| {
+            std::env::var(key).ok().or_else(|| dotenv.get(key).cloned())
+        })
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, AppError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let bind_raw = non_empty(&lookup, "BIND_ADDR")
+            .unwrap_or_else(|| "0.0.0.0:8080".to_string());
+        let bind_addr: SocketAddr = bind_raw.parse().map_err(|e| {
+            AppError::Config(format!("invalid BIND_ADDR '{bind_raw}': {e}"))
+        })?;
+
+        let app_title = non_empty(&lookup, "APP_TITLE")
+            .unwrap_or_else(|| "S3 Browser".to_string());
+
+        let s3_endpoint = non_empty(&lookup, "S3_ENDPOINT");
+        let s3_region = non_empty(&lookup, "S3_REGION")
+            .unwrap_or_else(|| "us-east-1".to_string());
+
+        let s3_access_key = non_empty(&lookup, "S3_ACCESS_KEY");
+        let s3_access_secret = non_empty(&lookup, "S3_ACCESS_SECRET");
+        if s3_access_key.is_some() != s3_access_secret.is_some() {
+            return Err(AppError::Config(
+                "S3_ACCESS_KEY and S3_ACCESS_SECRET must both be set or both \
+                 unset"
+                    .to_string(),
+            ));
+        }
+
+        let s3_force_path_style =
+            match non_empty(&lookup, "S3_FORCE_PATH_STYLE") {
+                Some(v) => parse_bool("S3_FORCE_PATH_STYLE", &v)?,
+                None => s3_endpoint.is_some(),
+            };
+
+        let read_only = match non_empty(&lookup, "READ_ONLY") {
+            Some(v) => parse_bool("READ_ONLY", &v)?,
+            None => true,
+        };
+
+        let thumb_concurrency = match non_empty(&lookup, "THUMB_CONCURRENCY") {
+            Some(v) => {
+                let parsed: usize = v.parse().map_err(|e| {
+                    AppError::Config(format!(
+                        "invalid THUMB_CONCURRENCY '{v}': {e}"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(AppError::Config(
+                        "THUMB_CONCURRENCY must be at least 1".to_string(),
+                    ));
+                }
+                parsed
+            }
+            None => 2,
+        };
+
+        let auth = parse_auth_config(&lookup)?;
+
+        Ok(Self {
+            bind_addr,
+            app_title,
+            s3_endpoint,
+            s3_region,
+            s3_access_key,
+            s3_access_secret,
+            s3_force_path_style,
+            read_only,
+            thumb_concurrency,
+            auth,
+        })
+    }
+}
+
+fn parse_auth_config<F>(lookup: &F) -> Result<AuthConfig, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let username = non_empty(lookup, "AUTH_USERNAME");
+    let password = non_empty(lookup, "AUTH_PASSWORD");
+    let password_hash = non_empty(lookup, "AUTH_PASSWORD_HASH");
+
+    let has_secret = password.is_some() || password_hash.is_some();
+    if username.is_some() != has_secret {
+        return Err(AppError::Config(
+            "AUTH_USERNAME must be paired with AUTH_PASSWORD or \
+             AUTH_PASSWORD_HASH"
+                .to_string(),
+        ));
+    }
+
+    let enabled = username.is_some() && has_secret;
+
+    let session_secret = match non_empty(lookup, "AUTH_SESSION_SECRET") {
+        Some(secret) => {
+            if enabled && secret.len() < 32 {
+                tracing::warn!(
+                    "AUTH_SESSION_SECRET is shorter than 32 bytes; consider \
+                     using a stronger secret"
+                );
+            }
+            secret.into_bytes()
+        }
+        None => {
+            let mut bytes = vec![0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+            if enabled {
+                tracing::warn!(
+                    "AUTH_SESSION_SECRET is unset; generated an ephemeral \
+                     secret (sessions will reset on container restart)"
+                );
+            }
+            bytes
+        }
+    };
+
+    let session_ttl_days = match non_empty(lookup, "AUTH_SESSION_TTL_DAYS") {
+        Some(v) => {
+            let days: u64 = v.parse().map_err(|e| {
+                AppError::Config(format!(
+                    "invalid AUTH_SESSION_TTL_DAYS '{v}': {e}"
+                ))
+            })?;
+            if days == 0 {
+                return Err(AppError::Config(
+                    "AUTH_SESSION_TTL_DAYS must be at least 1".to_string(),
+                ));
+            }
+            days
+        }
+        None => 30,
+    };
+
+    let cookie_secure = match non_empty(lookup, "AUTH_COOKIE_SECURE") {
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "auto" => CookieSecure::Auto,
+            "true" | "1" | "yes" => CookieSecure::True,
+            "false" | "0" | "no" => CookieSecure::False,
+            _ => {
+                return Err(AppError::Config(format!(
+                    "invalid AUTH_COOKIE_SECURE '{v}': expected auto, true, \
+                     or false"
+                )));
+            }
+        },
+        None => CookieSecure::Auto,
+    };
+
+    Ok(AuthConfig {
+        enabled,
+        username,
+        password,
+        password_hash,
+        session_secret,
+        session_ttl_days,
+        cookie_secure,
+    })
+}
+
+fn load_dotenv_file(path: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return map;
+    };
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let val = val.trim();
+        let unquoted = if (val.starts_with('\'') && val.ends_with('\''))
+            || (val.starts_with('"') && val.ends_with('"'))
+        {
+            &val[1..val.len().saturating_sub(1)]
+        } else {
+            val
+        };
+        map.insert(key.to_string(), unquoted.to_string());
+    }
+    map
+}
+
+fn non_empty<F>(lookup: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(key)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_bool(key: &str, raw: &str) -> Result<bool, AppError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(AppError::Config(format!(
+            "invalid {key} '{raw}': expected true or false"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn map_lookup<'a>(
+        pairs: &'a [(&'a str, &'a str)],
+    ) -> impl Fn(&str) -> Option<String> + 'a {
+        let map: HashMap<&str, &str> = pairs.iter().copied().collect();
+        move |k| map.get(k).map(|v| (*v).to_string())
+    }
+
+    #[test]
+    fn defaults_are_sensible() {
+        let cfg = Config::from_lookup(map_lookup(&[])).unwrap();
+        assert_eq!(cfg.bind_addr.to_string(), "0.0.0.0:8080");
+        assert_eq!(cfg.app_title, "S3 Browser");
+        assert_eq!(cfg.s3_region, "us-east-1");
+        assert!(!cfg.s3_force_path_style);
+        assert!(cfg.read_only);
+        assert_eq!(cfg.thumb_concurrency, 2);
+        assert!(!cfg.auth.enabled);
+        assert_eq!(cfg.auth.session_ttl_days, 30);
+        assert_eq!(cfg.auth.cookie_secure, CookieSecure::Auto);
+    }
+
+    #[test]
+    fn path_style_defaults_true_with_custom_endpoint() {
+        let cfg = Config::from_lookup(map_lookup(&[(
+            "S3_ENDPOINT",
+            "https://minio.local:9000",
+        )]))
+        .unwrap();
+        assert!(cfg.s3_force_path_style);
+    }
+
+    #[test]
+    fn partial_s3_credentials_fail() {
+        let err = Config::from_lookup(map_lookup(&[("S3_ACCESS_KEY", "abc")]))
+            .unwrap_err();
+        assert!(matches!(err, AppError::Config(_)));
+    }
+
+    #[test]
+    fn partial_auth_credentials_fail() {
+        let err =
+            Config::from_lookup(map_lookup(&[("AUTH_USERNAME", "admin")]))
+                .unwrap_err();
+        assert!(matches!(err, AppError::Config(_)));
+    }
+
+    #[test]
+    fn auth_enables_with_user_and_password() {
+        let cfg = Config::from_lookup(map_lookup(&[
+            ("AUTH_USERNAME", "admin"),
+            ("AUTH_PASSWORD", "secret"),
+            ("AUTH_COOKIE_SECURE", "true"),
+        ]))
+        .unwrap();
+        assert!(cfg.auth.enabled);
+        assert_eq!(cfg.auth.cookie_secure, CookieSecure::True);
+    }
+}

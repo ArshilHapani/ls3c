@@ -1,0 +1,263 @@
+mod auth;
+mod config;
+mod error;
+mod handlers;
+mod s3;
+mod thumb;
+
+use std::{net::SocketAddr, sync::Arc};
+
+use axum::{
+    Router, middleware,
+    routing::{get, post},
+};
+use tracing_subscriber::EnvFilter;
+
+use crate::{
+    auth::{RateLimiter, require_auth},
+    config::Config,
+    handlers::AppState,
+    s3::S3Service,
+    thumb::ThumbService,
+};
+
+#[tokio::main]
+async fn main() {
+    dotenvy::dotenv().ok();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cfg = match Config::from_env() {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            tracing::error!(error = %e, "failed to load configuration");
+            std::process::exit(1);
+        }
+    };
+
+    if !cfg.auth.enabled {
+        tracing::warn!(
+            "authentication is DISABLED (AUTH_USERNAME / AUTH_PASSWORD not \
+             set); all endpoints are publicly accessible"
+        );
+    }
+
+    let s3 = S3Service::from_config(&cfg).await;
+    let state = AppState {
+        config: Arc::clone(&cfg),
+        s3: Some(s3),
+        thumb: ThumbService::new(cfg.thumb_concurrency),
+        rate_limiter: RateLimiter::new(),
+    };
+
+    let app = build_router(state);
+    let addr = cfg.bind_addr;
+
+    tracing::info!(
+        %addr,
+        title = %cfg.app_title,
+        endpoint = cfg.s3_endpoint.as_deref().unwrap_or("aws-default"),
+        region = %cfg.s3_region,
+        force_path_style = cfg.s3_force_path_style,
+        static_creds = cfg.s3_access_key.is_some(),
+        auth_enabled = cfg.auth.enabled,
+        "starting ls3c server"
+    );
+
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(%addr, error = %e, "failed to bind listener");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(e) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    {
+        tracing::error!(error = %e, "server error");
+        std::process::exit(1);
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/api/buckets", get(handlers::list_buckets))
+        .route("/api/buckets/{bucket}", get(handlers::list_objects))
+        .route("/api/object/{bucket}", get(handlers::get_object))
+        .route("/api/thumb/{bucket}", get(handlers::get_thumb))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_auth,
+        ));
+
+    Router::new()
+        .route("/", get(handlers::index))
+        .route("/manifest.json", get(handlers::manifest))
+        .route("/logo.png", get(handlers::logo))
+        .route("/health", get(handlers::health))
+        .route("/api/auth/status", get(handlers::auth_status))
+        .route("/api/login", post(handlers::login))
+        .route("/api/logout", post(handlers::logout))
+        .merge(protected)
+        .with_state(state)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        ) {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutdown signal received");
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode, header::CONTENT_TYPE},
+    };
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::config::{AuthConfig, CookieSecure};
+
+    fn test_state(auth_enabled: bool) -> AppState {
+        let cfg = Config {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            app_title: "Test S3".into(),
+            s3_endpoint: None,
+            s3_region: "us-east-1".into(),
+            s3_access_key: None,
+            s3_access_secret: None,
+            s3_force_path_style: false,
+            read_only: true,
+            thumb_concurrency: 2,
+            auth: AuthConfig {
+                enabled: auth_enabled,
+                username: auth_enabled.then(|| "admin".into()),
+                password: auth_enabled.then(|| "secret".into()),
+                password_hash: None,
+                session_secret: vec![7; 32],
+                session_ttl_days: 30,
+                cookie_secure: CookieSecure::Auto,
+            },
+        };
+        AppState {
+            config: Arc::new(cfg),
+            s3: None,
+            thumb: ThumbService::new(2),
+            rate_limiter: RateLimiter::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn health_and_auth_status_work() {
+        let app = build_router(test_state(true));
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn protected_routes_require_auth_when_enabled() {
+        let app = build_router(test_state(true));
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/buckets")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Login and reuse cookie
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"username":"admin","password":"secret"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let cookie_hdr = login_res
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // With valid cookie, auth middleware passes (reaches handler, which
+        // returns 500 here only because s3 is None in this unit test).
+        let authed_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/buckets")
+                    .header("cookie", cookie_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(authed_res.status(), StatusCode::UNAUTHORIZED);
+    }
+}

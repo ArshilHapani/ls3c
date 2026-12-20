@@ -1,0 +1,251 @@
+use aws_config::BehaviorVersion;
+use aws_credential_types::Credentials;
+use aws_sdk_s3::{
+    Client,
+    config::{Builder as S3ConfigBuilder, Region},
+    error::SdkError,
+    operation::get_object::GetObjectError,
+    primitives::ByteStream,
+};
+use serde::Serialize;
+
+use crate::{config::Config, error::AppError};
+
+#[derive(Clone)]
+pub struct S3Service {
+    client: Client,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BucketInfo {
+    pub name: String,
+    pub creation_date: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ObjectItem {
+    pub key: String,
+    pub name: String,
+    pub size: i64,
+    pub last_modified: Option<String>,
+    pub etag: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListObjectsResult {
+    pub bucket: String,
+    pub prefix: String,
+    pub folders: Vec<String>,
+    pub files: Vec<ObjectItem>,
+    pub next_token: Option<String>,
+}
+
+pub enum GetObjectOutcome {
+    NotModified {
+        etag: Option<String>,
+    },
+    Ok {
+        is_partial: bool,
+        content_type: String,
+        content_length: Option<i64>,
+        etag: Option<String>,
+        content_range: Option<String>,
+        body: ByteStream,
+    },
+}
+
+impl S3Service {
+    pub async fn from_config(cfg: &Config) -> Self {
+        let region = Region::new(cfg.s3_region.clone());
+        let shared = aws_config::defaults(BehaviorVersion::latest())
+            .region(region.clone())
+            .load()
+            .await;
+
+        let mut builder = S3ConfigBuilder::from(&shared)
+            .region(region)
+            .force_path_style(cfg.s3_force_path_style);
+
+        if let (Some(key), Some(secret)) =
+            (&cfg.s3_access_key, &cfg.s3_access_secret)
+        {
+            let creds = Credentials::new(
+                key.clone(),
+                secret.clone(),
+                None,
+                None,
+                "ls3c-env",
+            );
+            builder = builder.credentials_provider(creds);
+        }
+
+        if let Some(endpoint) = &cfg.s3_endpoint {
+            builder = builder.endpoint_url(endpoint.clone());
+        }
+
+        let client = Client::from_conf(builder.build());
+        Self { client }
+    }
+
+    pub async fn list_buckets(&self) -> Result<Vec<BucketInfo>, AppError> {
+        let resp = self
+            .client
+            .list_buckets()
+            .send()
+            .await
+            .map_err(|e| map_sdk_error("list_buckets", e))?;
+
+        let buckets = resp
+            .buckets()
+            .iter()
+            .filter_map(|b| {
+                let name = b.name()?.to_string();
+                let creation_date = b.creation_date().map(|d| d.to_string());
+                Some(BucketInfo {
+                    name,
+                    creation_date,
+                })
+            })
+            .collect();
+
+        Ok(buckets)
+    }
+
+    pub async fn list_objects(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        token: Option<&str>,
+    ) -> Result<ListObjectsResult, AppError> {
+        let mut req =
+            self.client.list_objects_v2().bucket(bucket).delimiter("/");
+
+        if !prefix.is_empty() {
+            req = req.prefix(prefix);
+        }
+        if let Some(t) = token.filter(|s| !s.is_empty()) {
+            req = req.continuation_token(t);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| map_sdk_error("list_objects_v2", e))?;
+
+        let folders = resp
+            .common_prefixes()
+            .iter()
+            .filter_map(|cp| cp.prefix().map(str::to_string))
+            .collect();
+
+        let files = resp
+            .contents()
+            .iter()
+            .filter_map(|obj| {
+                let key = obj.key()?;
+                if key == prefix || key.ends_with('/') {
+                    return None;
+                }
+                let name = key.strip_prefix(prefix).unwrap_or(key).to_string();
+                Some(ObjectItem {
+                    key: key.to_string(),
+                    name,
+                    size: obj.size().unwrap_or(0),
+                    last_modified: obj.last_modified().map(|d| d.to_string()),
+                    etag: obj.e_tag().map(str::to_string),
+                })
+            })
+            .collect();
+
+        Ok(ListObjectsResult {
+            bucket: bucket.to_string(),
+            prefix: prefix.to_string(),
+            folders,
+            files,
+            next_token: resp.next_continuation_token().map(str::to_string),
+        })
+    }
+
+    pub async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        range: Option<&str>,
+        if_none_match: Option<&str>,
+    ) -> Result<GetObjectOutcome, AppError> {
+        let mut req = self.client.get_object().bucket(bucket).key(key);
+
+        if let Some(r) = range {
+            req = req.range(r);
+        }
+        if let Some(etag) = if_none_match {
+            req = req.if_none_match(etag);
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(SdkError::ServiceError(ctx)) => {
+                let code = ctx.raw().status().as_u16();
+                if code == 304 {
+                    let etag =
+                        ctx.raw().headers().get("etag").map(str::to_string);
+                    return Ok(GetObjectOutcome::NotModified { etag });
+                }
+                if code == 416 {
+                    return Err(AppError::RangeNotSatisfiable);
+                }
+                if code == 404
+                    || matches!(ctx.err(), GetObjectError::NoSuchKey(_))
+                {
+                    return Err(AppError::NotFound(key.to_string()));
+                }
+                return Err(AppError::S3(format!(
+                    "get_object failed ({code}): {}",
+                    ctx.err()
+                )));
+            }
+            Err(e) => return Err(map_sdk_error("get_object", e)),
+        };
+
+        let is_partial = resp.content_range().is_some();
+        let content_type = resp
+            .content_type()
+            .unwrap_or("application/octet-stream")
+            .to_string();
+
+        Ok(GetObjectOutcome::Ok {
+            is_partial,
+            content_type,
+            content_length: resp.content_length(),
+            etag: resp.e_tag().map(str::to_string),
+            content_range: resp.content_range().map(str::to_string),
+            body: resp.body,
+        })
+    }
+}
+
+fn map_sdk_error<E>(op: &str, err: SdkError<E>) -> AppError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if let SdkError::ServiceError(ctx) = &err {
+        let status = ctx.raw().status().as_u16();
+        if status == 404 {
+            return AppError::NotFound(
+                "bucket or object not found".to_string(),
+            );
+        }
+        let body = ctx
+            .raw()
+            .body()
+            .bytes()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let detail = aws_sdk_s3::error::DisplayErrorContext(&err);
+        return AppError::S3(format!(
+            "{op} failed (HTTP {status}): {detail} {body}"
+        ));
+    }
+    let detail = aws_sdk_s3::error::DisplayErrorContext(&err);
+    AppError::S3(format!("{op} failed: {detail}"))
+}
