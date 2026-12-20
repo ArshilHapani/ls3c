@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{
@@ -7,6 +9,7 @@ use aws_sdk_s3::{
     operation::get_object::GetObjectError,
     primitives::ByteStream,
 };
+use bytes::Bytes;
 use serde::Serialize;
 
 use crate::{config::Config, error::AppError};
@@ -38,6 +41,18 @@ pub struct ListObjectsResult {
     pub folders: Vec<String>,
     pub files: Vec<ObjectItem>,
     pub next_token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ObjectMetadata {
+    pub bucket: String,
+    pub key: String,
+    pub content_type: Option<String>,
+    pub content_length: Option<i64>,
+    pub last_modified: Option<String>,
+    pub etag: Option<String>,
+    pub storage_class: Option<String>,
+    pub metadata: BTreeMap<String, String>,
 }
 
 pub enum GetObjectOutcome {
@@ -220,6 +235,78 @@ impl S3Service {
             etag: resp.e_tag().map(str::to_string),
             content_range: resp.content_range().map(str::to_string),
             body: resp.body,
+        })
+    }
+
+    pub async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        content_type: Option<&str>,
+        data: Bytes,
+    ) -> Result<(), AppError> {
+        let mut req = self
+            .client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .body(ByteStream::from(data));
+        if let Some(ct) = content_type {
+            req = req.content_type(ct);
+        }
+        req.send()
+            .await
+            .map_err(|e| map_sdk_error("put_object", e))?;
+        Ok(())
+    }
+
+    pub async fn delete_object(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<(), AppError> {
+        self.client
+            .delete_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| map_sdk_error("delete_object", e))?;
+        Ok(())
+    }
+
+    pub async fn head_object(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<ObjectMetadata, AppError> {
+        let resp = self
+            .client
+            .head_object()
+            .bucket(bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(|e| map_sdk_error("head_object", e))?;
+
+        let metadata = resp
+            .metadata()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default();
+
+        Ok(ObjectMetadata {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            content_type: resp.content_type().map(str::to_string),
+            content_length: resp.content_length(),
+            last_modified: resp.last_modified().map(|d| d.to_string()),
+            etag: resp.e_tag().map(str::to_string),
+            storage_class: resp.storage_class().map(|s| s.as_str().to_string()),
+            metadata,
         })
     }
 }

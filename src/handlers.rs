@@ -14,6 +14,7 @@ use axum::{
     },
     response::{Html, IntoResponse, Response},
 };
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio_util::io::ReaderStream;
 
@@ -25,7 +26,10 @@ use crate::{
     },
     config::Config,
     error::AppError,
-    s3::{BucketInfo, GetObjectOutcome, ListObjectsResult, S3Service},
+    s3::{
+        BucketInfo, GetObjectOutcome, ListObjectsResult, ObjectMetadata,
+        S3Service,
+    },
     thumb::{ThumbOutcome, ThumbService},
 };
 
@@ -46,6 +50,7 @@ pub struct AuthStatusResponse {
     pub auth_enabled: bool,
     pub authenticated: bool,
     pub app_title: String,
+    pub read_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -63,7 +68,7 @@ pub struct ListObjectsQuery {
 #[derive(Deserialize)]
 pub struct ObjectQuery {
     pub key: String,
-    pub download: Option<bool>,
+    pub download: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +117,7 @@ pub async fn auth_status(
         auth_enabled: auth.enabled,
         authenticated,
         app_title: state.config.app_title.clone(),
+        read_only: state.config.read_only,
     })
 }
 
@@ -164,6 +170,16 @@ pub async fn logout(
 pub async fn list_buckets(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<BucketInfo>>, AppError> {
+    if let Some(configured) = &state.config.s3_buckets {
+        let buckets = configured
+            .iter()
+            .map(|name| BucketInfo {
+                name: name.clone(),
+                creation_date: None,
+            })
+            .collect();
+        return Ok(Json(buckets));
+    }
     let s3 = require_s3(&state)?;
     let buckets = s3.list_buckets().await?;
     Ok(Json(buckets))
@@ -242,7 +258,11 @@ pub async fn get_object(
             if let Some(cr) = content_range {
                 builder = builder.header(CONTENT_RANGE, cr);
             }
-            if query.download.unwrap_or(false) {
+            let wants_download = query
+                .download
+                .as_deref()
+                .is_some_and(|v| matches!(v, "1" | "true" | "yes"));
+            if wants_download {
                 let filename = query
                     .key
                     .rsplit('/')
@@ -313,6 +333,57 @@ pub async fn get_thumb(
                 .map_err(|e| AppError::Internal(e.to_string()))
         }
     }
+}
+
+pub async fn put_object(
+    State(state): State<AppState>,
+    Path(bucket): Path<String>,
+    Query(query): Query<ObjectQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, AppError> {
+    if state.config.read_only {
+        return Err(AppError::Forbidden("server is in read-only mode".into()));
+    }
+    if query.key.is_empty() {
+        return Err(AppError::BadRequest("missing key parameter".into()));
+    }
+    let s3 = require_s3(&state)?;
+    let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    s3.put_object(&bucket, &query.key, content_type, body)
+        .await?;
+    state.thumb.invalidate(&bucket, &query.key);
+    Ok(StatusCode::CREATED)
+}
+
+pub async fn delete_object(
+    State(state): State<AppState>,
+    Path(bucket): Path<String>,
+    Query(query): Query<ObjectQuery>,
+) -> Result<StatusCode, AppError> {
+    if state.config.read_only {
+        return Err(AppError::Forbidden("server is in read-only mode".into()));
+    }
+    if query.key.is_empty() {
+        return Err(AppError::BadRequest("missing key parameter".into()));
+    }
+    let s3 = require_s3(&state)?;
+    s3.delete_object(&bucket, &query.key).await?;
+    state.thumb.invalidate(&bucket, &query.key);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn get_meta(
+    State(state): State<AppState>,
+    Path(bucket): Path<String>,
+    Query(query): Query<ObjectQuery>,
+) -> Result<Json<ObjectMetadata>, AppError> {
+    if query.key.is_empty() {
+        return Err(AppError::BadRequest("missing key parameter".into()));
+    }
+    let s3 = require_s3(&state)?;
+    let meta = s3.head_object(&bucket, &query.key).await?;
+    Ok(Json(meta))
 }
 
 fn require_s3(state: &AppState) -> Result<&S3Service, AppError> {

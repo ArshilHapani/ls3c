@@ -29,6 +29,7 @@ pub struct Config {
     pub s3_access_key: Option<String>,
     pub s3_access_secret: Option<String>,
     pub s3_force_path_style: bool,
+    pub s3_buckets: Option<Vec<String>>,
     pub read_only: bool,
     pub thumb_concurrency: usize,
     pub auth: AuthConfig,
@@ -75,6 +76,16 @@ impl Config {
                 None => s3_endpoint.is_some(),
             };
 
+        let s3_buckets = non_empty(&lookup, "S3_BUCKETS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+
         let read_only = match non_empty(&lookup, "READ_ONLY") {
             Some(v) => parse_bool("READ_ONLY", &v)?,
             None => true,
@@ -107,6 +118,7 @@ impl Config {
             s3_access_key,
             s3_access_secret,
             s3_force_path_style,
+            s3_buckets,
             read_only,
             thumb_concurrency,
             auth,
@@ -311,5 +323,18 @@ mod tests {
         .unwrap();
         assert!(cfg.auth.enabled);
         assert_eq!(cfg.auth.cookie_secure, CookieSecure::True);
+    }
+
+    #[test]
+    fn s3_buckets_parses_comma_separated_list() {
+        let cfg = Config::from_lookup(map_lookup(&[(
+            "S3_BUCKETS",
+            " media , backups , ",
+        )]))
+        .unwrap();
+        assert_eq!(
+            cfg.s3_buckets,
+            Some(vec!["media".to_string(), "backups".to_string()])
+        );
     }
 }

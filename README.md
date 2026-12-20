@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="static/license-mit.svg" alt="MIT License" /></a>
 </p>
 
 ---
@@ -26,7 +26,8 @@
   - HMAC-SHA256 signed `HttpOnly` cookies with sliding refresh (>50% TTL).
   - Constant-time credential verification (`AUTH_PASSWORD`) or Argon2id (`AUTH_PASSWORD_HASH`).
   - Built-in per-IP rate limiting on `/api/login`.
-- **Mobile-First Dark PWA:** Responsive grid, iOS Safari *Add to Home Screen* support, 1-tap full-screen image lightbox with swipe/keyboard navigation, pinch-to-zoom, and native Web Share / download.
+- **Mobile-First Dark PWA:** Responsive **Grid**, **Compact**, and **List** views, URL state preservation (`?bucket=...&prefix=...`), in-folder filter, inline text/PDF/media preview, iOS Safari *Add to Home Screen* support, and a full-screen image lightbox with compressed `w=1200` preview (+ **Original** toggle), swipe/keyboard navigation, pinch-to-zoom, and Web Share / download.
+- **Optional Write Mode:** Set `READ_ONLY=false` to enable file uploads and object deletion directly from the UI.
 
 ---
 
@@ -91,7 +92,8 @@ All configuration is read from environment variables with sensible defaults:
 | `S3_ACCESS_KEY` | *(unset)* | Access key ID (falls back to AWS SDK credential chain if unset) |
 | `S3_ACCESS_SECRET` | *(unset)* | Secret access key (paired with `S3_ACCESS_KEY`) |
 | `S3_FORCE_PATH_STYLE` | `true` if `S3_ENDPOINT` is set, else `false` | Force path-style S3 requests |
-| `READ_ONLY` | `true` | Enforce read-only mode |
+| `S3_BUCKETS` | *(unset)* | Comma-separated bucket list for scoped keys without `ListBuckets` permission |
+| `READ_ONLY` | `true` | Enforce read-only mode (set `false` to enable upload/delete) |
 | `THUMB_CONCURRENCY` | `2` | Max concurrent thumbnail resize jobs |
 
 ### Authentication (Optional)
@@ -116,6 +118,19 @@ If `AUTH_USERNAME` and `AUTH_PASSWORD` / `AUTH_PASSWORD_HASH` are unset, authent
 - Forward `X-Forwarded-Proto: https` so `AUTH_COOKIE_SECURE=auto` sets the `Secure` flag on session cookies.
 - Forward `X-Forwarded-For` so the `/api/login` rate limiter (10 attempts/minute) tracks client IPs accurately.
 
+### Running on Plain HTTP (Local / LAN / Short Sessions)
+
+If you are running `ls3c` over plain `http://` (e.g., on `localhost` or a private LAN without TLS) with authentication enabled, disable the `Secure` cookie flag and optionally shorten the session lifetime:
+
+```env
+AUTH_USERNAME=admin
+AUTH_PASSWORD=change-me-please
+AUTH_COOKIE_SECURE=false
+AUTH_SESSION_TTL_DAYS=1
+```
+
+*(With `AUTH_COOKIE_SECURE=auto`, `Secure` is also omitted automatically when `X-Forwarded-Proto: https` is absent, and setting `AUTH_COOKIE_SECURE=false` guarantees browsers accept the cookie over HTTP.)*
+
 ---
 
 ## API Endpoints
@@ -132,6 +147,8 @@ If `AUTH_USERNAME` and `AUTH_PASSWORD` / `AUTH_PASSWORD_HASH` are unset, authent
 | `GET /api/buckets` | Protected | List accessible buckets |
 | `GET /api/buckets/{bucket}?prefix=&token=` | Protected | List folders & objects |
 | `GET /api/object/{bucket}?key=` | Protected | Stream object (`Range` & `ETag` supported) |
+| `POST /api/object/{bucket}?key=` | Protected | Upload object (requires `READ_ONLY=false`) |
+| `DELETE /api/object/{bucket}?key=` | Protected | Delete object (requires `READ_ONLY=false`) |
 | `GET /api/thumb/{bucket}?key=&w=400` | Protected | On-the-fly resized thumbnail |
 
 ---

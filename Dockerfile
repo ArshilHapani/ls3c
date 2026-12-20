@@ -19,4 +19,7 @@ COPY --from=builder /app/target/release/ls3c /usr/local/bin/ls3c
 EXPOSE 8080
 ENV BIND_ADDR=0.0.0.0:8080
 
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["/usr/local/bin/ls3c", "--healthcheck"]
+
 ENTRYPOINT ["/usr/local/bin/ls3c"]

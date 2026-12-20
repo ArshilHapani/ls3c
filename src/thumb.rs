@@ -1,7 +1,11 @@
-use std::{io::Cursor, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::Cursor,
+    sync::{Arc, Mutex},
+};
 
 use bytes::Bytes;
-use image::{ImageFormat, imageops::FilterType};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -12,10 +16,40 @@ use crate::{
 const MAX_SOURCE_BYTES: usize = 50 * 1024 * 1024;
 const MIN_WIDTH: u32 = 64;
 const MAX_WIDTH: u32 = 1200;
+const CACHE_MAX_ENTRIES: usize = 200;
+
+#[derive(Default)]
+struct ThumbCache {
+    map: HashMap<String, (Bytes, Option<String>)>,
+    order: VecDeque<String>,
+}
+
+impl ThumbCache {
+    fn get(&self, key: &str) -> Option<(Bytes, Option<String>)> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, val: (Bytes, Option<String>)) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) =
+            self.map.entry(key.clone())
+        {
+            e.insert(val);
+            return;
+        }
+        while self.order.len() >= CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+}
 
 #[derive(Clone)]
 pub struct ThumbService {
     semaphore: Arc<Semaphore>,
+    cache: Arc<Mutex<ThumbCache>>,
 }
 
 pub enum ThumbOutcome {
@@ -33,6 +67,15 @@ impl ThumbService {
     pub fn new(concurrency: usize) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
+            cache: Arc::new(Mutex::new(ThumbCache::default())),
+        }
+    }
+
+    pub fn invalidate(&self, bucket: &str, key: &str) {
+        let prefix = format!("{bucket}/{key}@");
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.map.retain(|k, _| !k.starts_with(&prefix));
+            guard.order.retain(|k| !k.starts_with(&prefix));
         }
     }
 
@@ -45,6 +88,22 @@ impl ThumbService {
         if_none_match: Option<&str>,
     ) -> Result<ThumbOutcome, AppError> {
         let clamped_w = width.clamp(MIN_WIDTH, MAX_WIDTH);
+        let cache_key = format!("{bucket}/{key}@{clamped_w}");
+        if let Ok(guard) = self.cache.lock()
+            && let Some((cached_bytes, cached_etag)) = guard.get(&cache_key)
+        {
+            if let (Some(req_etag), Some(tag)) = (if_none_match, &cached_etag)
+                && req_etag.trim() == tag.as_str()
+            {
+                return Ok(ThumbOutcome::NotModified { etag: cached_etag });
+            }
+            return Ok(ThumbOutcome::Ok {
+                bytes: cached_bytes,
+                content_type: "image/jpeg",
+                etag: cached_etag,
+            });
+        }
+
         let raw_if_none_match =
             if_none_match.map(|val| strip_thumb_etag_suffix(val, clamped_w));
 
@@ -102,6 +161,10 @@ impl ThumbService {
 
         let thumb_etag = etag.map(|e| format_thumb_etag(&e, clamped_w));
 
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.insert(cache_key, (encoded.0.clone(), thumb_etag.clone()));
+        }
+
         Ok(ThumbOutcome::Ok {
             bytes: encoded.0,
             content_type: encoded.1,
@@ -127,15 +190,10 @@ pub fn resize_to_webp_or_jpeg(
         img
     };
 
-    let mut out = Cursor::new(Vec::new());
-    if resized.write_to(&mut out, ImageFormat::WebP).is_ok() {
-        return Ok((Bytes::from(out.into_inner()), "image/webp"));
-    }
-
     let mut jpeg_out = Cursor::new(Vec::new());
-    resized
-        .to_rgb8()
-        .write_to(&mut jpeg_out, ImageFormat::Jpeg)
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_out, 75);
+    encoder
+        .encode_image(&resized.to_rgb8())
         .map_err(|e| AppError::Internal(format!("encode thumbnail: {e}")))?;
     Ok((Bytes::from(jpeg_out.into_inner()), "image/jpeg"))
 }
@@ -154,7 +212,7 @@ fn strip_thumb_etag_suffix(header_val: &str, width: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use image::{ImageBuffer, Rgba};
+    use image::{ImageBuffer, ImageFormat, Rgba};
 
     use super::*;
 
@@ -167,7 +225,7 @@ mod tests {
 
         let (bytes, mime) =
             resize_to_webp_or_jpeg(&png_bytes.into_inner(), 400).unwrap();
-        assert_eq!(mime, "image/webp");
+        assert_eq!(mime, "image/jpeg");
 
         let decoded = image::load_from_memory(&bytes).unwrap();
         assert_eq!(decoded.width(), 400);
@@ -179,5 +237,21 @@ mod tests {
         let formatted = format_thumb_etag("\"abc123\"", 400);
         assert_eq!(formatted, "\"abc123-w400\"");
         assert_eq!(strip_thumb_etag_suffix(&formatted, 400), "\"abc123\"");
+    }
+
+    #[test]
+    fn cache_invalidate_evicts_all_widths_for_key() {
+        let svc = ThumbService::new(1);
+        {
+            let mut guard = svc.cache.lock().unwrap();
+            guard.insert("b/img.jpg@400".into(), (Bytes::from("a"), None));
+            guard.insert("b/img.jpg@128".into(), (Bytes::from("b"), None));
+            guard.insert("b/other.jpg@400".into(), (Bytes::from("c"), None));
+        }
+        svc.invalidate("b", "img.jpg");
+        let guard = svc.cache.lock().unwrap();
+        assert!(guard.get("b/img.jpg@400").is_none());
+        assert!(guard.get("b/img.jpg@128").is_none());
+        assert!(guard.get("b/other.jpg@400").is_some());
     }
 }

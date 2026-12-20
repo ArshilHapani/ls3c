@@ -10,5 +10,11 @@ services:
     mem_limit: 256m
     cpus: 1.0
     read_only: true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ls3c", "--healthcheck"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     security_opt:
       - no-new-privileges:true

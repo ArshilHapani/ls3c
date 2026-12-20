@@ -5,10 +5,17 @@ mod handlers;
 mod s3;
 mod thumb;
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
-    Router, middleware,
+    Router,
+    extract::DefaultBodyLimit,
+    middleware,
     routing::{get, post},
 };
 use tracing_subscriber::EnvFilter;
@@ -23,6 +30,9 @@ use crate::{
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|a| a == "--healthcheck") {
+        std::process::exit(run_healthcheck());
+    }
     dotenvy::dotenv().ok();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -92,7 +102,14 @@ pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/buckets", get(handlers::list_buckets))
         .route("/api/buckets/{bucket}", get(handlers::list_objects))
-        .route("/api/object/{bucket}", get(handlers::get_object))
+        .route(
+            "/api/object/{bucket}",
+            get(handlers::get_object)
+                .post(handlers::put_object)
+                .delete(handlers::delete_object)
+                .layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
+        )
+        .route("/api/meta/{bucket}", get(handlers::get_meta))
         .route("/api/thumb/{bucket}", get(handlers::get_thumb))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -109,6 +126,33 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/logout", post(handlers::logout))
         .merge(protected)
         .with_state(state)
+}
+
+fn run_healthcheck() -> i32 {
+    let bind_addr = std::env::var("BIND_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let port = bind_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(8080);
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+
+    let Ok(mut stream) =
+        TcpStream::connect_timeout(&target, Duration::from_secs(2))
+    else {
+        return 1;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let req = b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n";
+    if stream.write_all(req).is_err() {
+        return 1;
+    }
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return 1;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    if head.contains("200 OK") { 0 } else { 1 }
 }
 
 async fn shutdown_signal() {
@@ -155,6 +199,7 @@ mod tests {
             s3_access_key: None,
             s3_access_secret: None,
             s3_force_path_style: false,
+            s3_buckets: None,
             read_only: true,
             thumb_concurrency: 2,
             auth: AuthConfig {
@@ -259,5 +304,35 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(authed_res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn write_endpoints_blocked_when_read_only() {
+        let app = build_router(test_state(false));
+
+        let post_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/object/mybucket?key=test.txt")
+                    .body(Body::from("hello"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_res.status(), StatusCode::FORBIDDEN);
+
+        let del_res = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/object/mybucket?key=test.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::FORBIDDEN);
     }
 }
