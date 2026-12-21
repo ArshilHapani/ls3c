@@ -26,7 +26,7 @@
   - HMAC-SHA256 signed `HttpOnly` cookies with sliding refresh (>50% TTL).
   - Constant-time credential verification (`AUTH_PASSWORD`) or Argon2id (`AUTH_PASSWORD_HASH`).
   - Built-in per-IP rate limiting on `/api/login`.
-- **Mobile-First Dark PWA:** Responsive **Grid**, **Compact**, and **List** views, URL state preservation (`?bucket=...&prefix=...`), in-folder filter, inline text/PDF/media preview, iOS Safari *Add to Home Screen* support, and a full-screen image lightbox with compressed `w=1200` preview (+ **Original** toggle), swipe/keyboard navigation, pinch-to-zoom, and Web Share / download.
+- **Mobile-First Dark PWA:** Responsive **Grid**, **Compact**, and **List** views, URL state preservation (`?bucket=...&prefix=...`), in-folder filter, inline text/PDF/media preview, iOS Safari *Add to Home Screen* support, and a full-screen image viewer with compressed `w=1200` preview (+ **Original** toggle), zoom (wheel / pinch / double-tap / buttons / keyboard) with pan, image counter, neighbour preloading, fullscreen, swipe/keyboard navigation, and Web Share / download.
 - **Optional Write Mode:** Set `READ_ONLY=false` to enable file uploads and object deletion directly from the UI.
 
 ## Screenshots

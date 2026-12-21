@@ -373,8 +373,19 @@
       max-height: 100%;
       object-fit: contain;
       user-select: none;
+      -webkit-user-select: none;
+      -webkit-user-drag: none;
       border-radius: 4px;
     }
+    .modal-stage.viewer-active { touch-action: none; }
+    .modal-stage.viewer-active img { cursor: zoom-in; will-change: transform; }
+    .modal-stage.viewer-active img.zoomed { cursor: grab; }
+    .modal-stage.viewer-active img.dragging { cursor: grabbing; }
+    .viewer-counter { color: var(--muted); font-size: 0.85rem; white-space: nowrap; }
+    .viewer-controls { display: none; align-items: center; gap: 6px; }
+    .viewer-controls.open { display: inline-flex; }
+    .viewer-controls button { min-width: 36px; }
+    #zoomResetBtn { min-width: 58px; font-variant-numeric: tabular-nums; }
     .modal-stage video, .modal-stage audio {
       max-width: 100%;
       max-height: 100%;
@@ -509,6 +520,13 @@
   <div class="modal" id="modal">
     <div class="modal-bar">
       <div class="modal-title" id="modalTitle"></div>
+      <span class="viewer-counter" id="viewerCounter" style="display:none" aria-live="polite"></span>
+      <div class="viewer-controls" id="viewerControls" role="group" aria-label="Image viewer controls">
+        <button id="zoomOutBtn" type="button" aria-label="Zoom out" title="Zoom out (-)">−</button>
+        <button id="zoomResetBtn" type="button" aria-label="Reset zoom" title="Reset zoom (0)">100%</button>
+        <button id="zoomInBtn" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+        <button id="fullscreenBtn" type="button" aria-label="Toggle fullscreen" title="Toggle fullscreen (F)">⛶</button>
+      </div>
       <button id="origBtn" style="display:none">Original</button>
       <button id="delModalBtn" class="danger" style="display:none">Delete</button>
       <button id="shareBtn">Share / Download</button>
@@ -991,6 +1009,7 @@
 
     async function openMetaModal(item) {
       state.lightboxIdx = -1;
+      hideViewerControls();
       $("origBtn").style.display = "none";
       configureDeleteBtn(item);
       $("modalTitle").textContent = `${item.name} — Metadata`;
@@ -1025,6 +1044,66 @@
       }
     }
 
+    // --- Image viewer (zoom / pan / pinch) ---
+    const viewer = { scale: 1, x: 0, y: 0, pointers: new Map(), pinchDist: 0, lastTap: 0, swipeX: null, moved: false };
+    const MIN_SCALE = 1, MAX_SCALE = 8;
+
+    function hideViewerControls() {
+      $("viewerControls").classList.remove("open");
+      $("viewerCounter").style.display = "none";
+      $("modalStage").classList.remove("viewer-active");
+      resetZoom(false);
+    }
+
+    function clampPan() {
+      const img = $("lightboxImg"), stage = $("modalStage");
+      if (!img) return;
+      const maxX = Math.max(0, (img.clientWidth * viewer.scale - stage.clientWidth) / 2);
+      const maxY = Math.max(0, (img.clientHeight * viewer.scale - stage.clientHeight) / 2);
+      viewer.x = Math.min(maxX, Math.max(-maxX, viewer.x));
+      viewer.y = Math.min(maxY, Math.max(-maxY, viewer.y));
+    }
+
+    function applyZoom() {
+      const img = $("lightboxImg");
+      if (!img) return;
+      clampPan();
+      img.style.transform = `translate(${viewer.x}px, ${viewer.y}px) scale(${viewer.scale})`;
+      img.classList.toggle("zoomed", viewer.scale > 1);
+      $("zoomResetBtn").textContent = `${Math.round(viewer.scale * 100)}%`;
+      $("zoomOutBtn").disabled = viewer.scale <= MIN_SCALE;
+      $("zoomInBtn").disabled = viewer.scale >= MAX_SCALE;
+    }
+
+    function resetZoom(apply = true) {
+      viewer.scale = 1; viewer.x = 0; viewer.y = 0;
+      if (apply) applyZoom();
+    }
+
+    // Zoom keeping the image point under (clientX, clientY) stationary.
+    function zoomTo(nextScale, clientX, clientY) {
+      const stage = $("modalStage");
+      const rect = stage.getBoundingClientRect();
+      const px = (clientX ?? rect.left + rect.width / 2) - (rect.left + rect.width / 2);
+      const py = (clientY ?? rect.top + rect.height / 2) - (rect.top + rect.height / 2);
+      const scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, nextScale));
+      const ratio = scale / viewer.scale;
+      viewer.x = px - (px - viewer.x) * ratio;
+      viewer.y = py - (py - viewer.y) * ratio;
+      viewer.scale = scale;
+      if (scale === 1) { viewer.x = 0; viewer.y = 0; }
+      applyZoom();
+    }
+
+    function preloadNeighbours(idx) {
+      [-1, 1].forEach((d) => {
+        const n = state.images[(idx + d + state.images.length) % state.images.length];
+        if (!n || n === state.images[idx]) return;
+        const img = new Image();
+        img.src = /\.(gif|svg)$/i.test(n.name) ? objectUrl(n.key) : thumbUrl(n.key, 1200);
+      });
+    }
+
     function openLightbox(idx) {
       if (idx < 0 || idx >= state.images.length) return;
       state.lightboxIdx = idx;
@@ -1032,20 +1111,27 @@
       const keepRaw = /\.(gif|svg)$/i.test(item.name);
       const previewSrc = keepRaw ? objectUrl(item.key) : thumbUrl(item.key, 1200);
       $("modalTitle").textContent = item.name;
+      $("viewerCounter").textContent = `${idx + 1} / ${state.images.length}`;
+      $("viewerCounter").style.display = "inline";
+      $("viewerControls").classList.add("open");
+      $("fullscreenBtn").style.display = document.fullscreenEnabled ? "" : "none";
       $("origBtn").style.display = keepRaw ? "none" : "inline-block";
       $("origBtn").disabled = false;
       $("origBtn").textContent = "Original";
       configureDeleteBtn(item);
+      $("modalStage").classList.add("viewer-active");
       $("modalStage").innerHTML = `
-        <button class="nav-btn prev" id="prevImgBtn" aria-label="Previous">‹</button>
-        <img id="lightboxImg" src="${previewSrc}" alt="" />
-        <button class="nav-btn next" id="nextImgBtn" aria-label="Next">›</button>
+        <button class="nav-btn prev" id="prevImgBtn" aria-label="Previous image">‹</button>
+        <img id="lightboxImg" src="${previewSrc}" alt="${item.name.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;")}" draggable="false" />
+        <button class="nav-btn next" id="nextImgBtn" aria-label="Next image">›</button>
       `;
+      resetZoom();
+      preloadNeighbours(idx);
       $("origBtn").onclick = () => {
         $("origBtn").disabled = true;
         $("origBtn").textContent = "Loading...";
         const img = $("lightboxImg");
-        img.onload = () => { $("origBtn").style.display = "none"; };
+        img.onload = () => { $("origBtn").style.display = "none"; applyZoom(); };
         img.src = objectUrl(item.key);
       };
       $("prevImgBtn").onclick = (e) => { e.stopPropagation(); stepLightbox(-1); };
@@ -1056,6 +1142,7 @@
 
     function openMediaModal(item, kind) {
       state.lightboxIdx = -1;
+      hideViewerControls();
       $("origBtn").style.display = "none";
       configureDeleteBtn(item);
       $("modalTitle").textContent = item.name;
@@ -1069,6 +1156,7 @@
 
     async function openDocModal(item, kind) {
       state.lightboxIdx = -1;
+      hideViewerControls();
       $("origBtn").style.display = "none";
       configureDeleteBtn(item);
       $("modalTitle").textContent = item.name;
@@ -1114,6 +1202,8 @@
     }
 
     function closeModal() {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      hideViewerControls();
       $("modal").classList.remove("open");
       $("modalStage").innerHTML = "";
       state.lightboxIdx = -1;
@@ -1312,21 +1402,106 @@
     };
     $("closeModalBtn").onclick = closeModal;
 
-    $("modalStage").addEventListener("touchstart", (e) => {
-      if (e.touches.length === 1) state.touchStartX = e.touches[0].clientX;
-    }, { passive: true });
-    $("modalStage").addEventListener("touchend", (e) => {
-      if (state.lightboxIdx < 0 || e.changedTouches.length !== 1) return;
-      const dx = e.changedTouches[0].clientX - state.touchStartX;
-      if (Math.abs(dx) > 50) stepLightbox(dx < 0 ? 1 : -1);
-    }, { passive: true });
+    // Viewer controls
+    $("zoomInBtn").onclick = () => zoomTo(viewer.scale * 1.25);
+    $("zoomOutBtn").onclick = () => zoomTo(viewer.scale / 1.25);
+    $("zoomResetBtn").onclick = () => resetZoom();
+    $("fullscreenBtn").onclick = () => {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else $("modal").requestFullscreen?.().catch(() => {});
+    };
+    document.addEventListener("fullscreenchange", () => {
+      $("fullscreenBtn").textContent = document.fullscreenElement ? "⛶ Exit" : "⛶";
+      applyZoom();
+    });
+
+    const stage = $("modalStage");
+    stage.addEventListener("wheel", (e) => {
+      if (state.lightboxIdx < 0) return;
+      e.preventDefault();
+      zoomTo(viewer.scale * Math.exp(-e.deltaY * 0.0015), e.clientX, e.clientY);
+    }, { passive: false });
+
+    stage.addEventListener("dblclick", (e) => {
+      if (state.lightboxIdx < 0 || e.target.closest(".nav-btn")) return;
+      zoomTo(viewer.scale > 1 ? 1 : 2.5, e.clientX, e.clientY);
+    });
+
+    stage.addEventListener("pointerdown", (e) => {
+      if (state.lightboxIdx < 0 || e.target.closest(".nav-btn")) return;
+      stage.setPointerCapture(e.pointerId);
+      viewer.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      viewer.moved = false;
+      if (viewer.pointers.size === 1) viewer.swipeX = e.clientX;
+      if (viewer.pointers.size === 2) {
+        const [a, b] = [...viewer.pointers.values()];
+        viewer.pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+        viewer.swipeX = null;
+      }
+      $("lightboxImg")?.classList.add("dragging");
+    });
+
+    stage.addEventListener("pointermove", (e) => {
+      if (!viewer.pointers.has(e.pointerId)) return;
+      const prev = viewer.pointers.get(e.pointerId);
+      viewer.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (viewer.pointers.size === 2) {
+        const [a, b] = [...viewer.pointers.values()];
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        if (viewer.pinchDist > 0) {
+          zoomTo(viewer.scale * (dist / viewer.pinchDist), (a.x + b.x) / 2, (a.y + b.y) / 2);
+        }
+        viewer.pinchDist = dist;
+        viewer.moved = true;
+      } else if (viewer.scale > 1) {
+        viewer.x += e.clientX - prev.x;
+        viewer.y += e.clientY - prev.y;
+        if (Math.abs(e.clientX - prev.x) + Math.abs(e.clientY - prev.y) > 2) viewer.moved = true;
+        applyZoom();
+      }
+    });
+
+    function endPointer(e) {
+      if (!viewer.pointers.has(e.pointerId)) return;
+      viewer.pointers.delete(e.pointerId);
+      $("lightboxImg")?.classList.remove("dragging");
+      if (viewer.pointers.size > 0) return;
+      viewer.pinchDist = 0;
+      if (state.lightboxIdx < 0) return;
+      // Double-tap to toggle zoom (touch; mouse uses dblclick).
+      if (e.pointerType === "touch" && !viewer.moved) {
+        const now = Date.now();
+        if (now - viewer.lastTap < 300) {
+          zoomTo(viewer.scale > 1 ? 1 : 2.5, e.clientX, e.clientY);
+          viewer.lastTap = 0;
+          viewer.swipeX = null;
+          return;
+        }
+        viewer.lastTap = now;
+      }
+      // Swipe navigation only when not zoomed.
+      if (viewer.scale === 1 && viewer.swipeX !== null && e.pointerType !== "mouse") {
+        const dx = e.clientX - viewer.swipeX;
+        if (Math.abs(dx) > 50) stepLightbox(dx < 0 ? 1 : -1);
+      }
+      viewer.swipeX = null;
+    }
+    stage.addEventListener("pointerup", endPointer);
+    stage.addEventListener("pointercancel", endPointer);
+    stage.addEventListener("dragstart", (e) => e.preventDefault());
 
     document.addEventListener("click", closeAllFileMenus);
     document.addEventListener("keydown", (e) => {
       if (!$("modal").classList.contains("open")) return;
-      if (e.key === "Escape") closeModal();
+      if (e.key === "Escape" && !document.fullscreenElement) closeModal();
       if (e.key === "ArrowLeft") stepLightbox(-1);
       if (e.key === "ArrowRight") stepLightbox(1);
+      if (state.lightboxIdx >= 0) {
+        if (e.key === "+" || e.key === "=") zoomTo(viewer.scale * 1.25);
+        if (e.key === "-" || e.key === "_") zoomTo(viewer.scale / 1.25);
+        if (e.key === "0") resetZoom();
+        if (e.key === "f" || e.key === "F") $("fullscreenBtn").click();
+      }
     });
 
     window.addEventListener("popstate", () => {
