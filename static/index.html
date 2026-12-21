@@ -1221,16 +1221,19 @@
     }
 
     async function collectDroppedEntries(dataTransfer) {
-      const items = Array.from(dataTransfer.items || []);
-      if (items.length && items[0].webkitGetAsEntry) {
+      const items = Array.from(dataTransfer?.items || []);
+      const files = Array.from(dataTransfer?.files || []);
+      if (items.length && typeof items[0].webkitGetAsEntry === "function") {
+        // Read all DataTransferItem entries synchronously before any await,
+        // because browsers clear DataTransfer after the drop handler yields.
+        const rawEntries = items.map((item) => item.webkitGetAsEntry()).filter(Boolean);
         const out = [];
-        for (const item of items) {
-          const entry = item.webkitGetAsEntry();
-          if (entry) out.push(...await readEntryFiles(entry));
+        for (const entry of rawEntries) {
+          out.push(...await readEntryFiles(entry));
         }
-        return out;
+        if (out.length) return out;
       }
-      return Array.from(dataTransfer.files || []).map((file) => ({
+      return files.map((file) => ({
         file,
         relPath: file.name,
       }));
@@ -1271,23 +1274,26 @@
 
     let dragDepth = 0;
     const canDropUpload = () => state.authenticated && state.bucket && !state.readOnly;
+    const hasDraggedFiles = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
     document.addEventListener("dragenter", (e) => {
-      if (!canDropUpload()) return;
+      if (!canDropUpload() || !hasDraggedFiles(e)) return;
       e.preventDefault();
       dragDepth++;
+      const target = state.prefix ? `${state.bucket}/${state.prefix}` : state.bucket;
+      $("dropOverlay").textContent = `Drop files or folders to upload to ${target}`;
       $("dropOverlay").classList.add("active");
     });
     document.addEventListener("dragover", (e) => {
-      if (!canDropUpload()) return;
+      if (!canDropUpload() || !hasDraggedFiles(e)) return;
       e.preventDefault();
     });
-    document.addEventListener("dragleave", () => {
-      if (!canDropUpload()) return;
+    document.addEventListener("dragleave", (e) => {
+      if (!canDropUpload() || !hasDraggedFiles(e)) return;
       dragDepth = Math.max(0, dragDepth - 1);
       if (dragDepth === 0) $("dropOverlay").classList.remove("active");
     });
     document.addEventListener("drop", async (e) => {
-      if (!canDropUpload()) return;
+      if (!canDropUpload() || !hasDraggedFiles(e)) return;
       e.preventDefault();
       dragDepth = 0;
       $("dropOverlay").classList.remove("active");
