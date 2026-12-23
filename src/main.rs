@@ -63,7 +63,10 @@ async fn main() {
     let state = AppState {
         config: Arc::clone(&cfg),
         s3: Some(s3),
-        thumb: ThumbService::new(cfg.thumb_concurrency),
+        thumb: ThumbService::new(
+            cfg.thumb_concurrency,
+            cfg.thumb_fetch_concurrency,
+        ),
         rate_limiter: RateLimiter::new(),
         cache_scope: scope_fingerprint(&cfg),
         cache,
@@ -211,6 +214,7 @@ mod tests {
             s3_buckets: None,
             read_only: true,
             thumb_concurrency: 2,
+            thumb_fetch_concurrency: 6,
             cache_enabled: false,
             cache_path: "ls3c-cache.redb".into(),
             cache_ttl_secs: 60,
@@ -229,7 +233,7 @@ mod tests {
         AppState {
             config: Arc::new(cfg),
             s3: None,
-            thumb: ThumbService::new(2),
+            thumb: ThumbService::new(2, 6),
             rate_limiter: RateLimiter::new(),
             cache: Arc::new(DisabledCache),
             cache_scope: "test-scope".into(),

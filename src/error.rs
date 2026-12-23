@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    http::StatusCode,
+    http::{StatusCode, header::CACHE_CONTROL},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -61,6 +61,33 @@ impl IntoResponse for AppError {
             tracing::error!(%status, error = %msg, "request failed");
         }
 
-        (status, Json(ErrorBody { error: &msg })).into_response()
+        // Failures must never be cached by the browser or a proxy: a
+        // transient thumbnail/preview error would otherwise stick as a
+        // permanently broken image. Clients retry with backoff instead.
+        (
+            status,
+            [(CACHE_CONTROL, "no-store")],
+            Json(ErrorBody { error: &msg }),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::header::CACHE_CONTROL;
+
+    use super::*;
+
+    #[test]
+    fn error_responses_are_never_cached() {
+        for err in [
+            AppError::S3("upstream down".into()),
+            AppError::BadRequest("bad image".into()),
+            AppError::NotFound("missing".into()),
+        ] {
+            let res = err.into_response();
+            assert_eq!(res.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        }
     }
 }

@@ -32,6 +32,11 @@ pub struct Config {
     pub s3_buckets: Option<Vec<String>>,
     pub read_only: bool,
     pub thumb_concurrency: usize,
+    /// Max concurrent source-image downloads for thumbnail generation.
+    /// Downloads are bandwidth-bound, decode is CPU-bound, so they are
+    /// bounded separately: holding a decode slot across a multi-MB S3
+    /// download serialised whole grids behind `thumb_concurrency`.
+    pub thumb_fetch_concurrency: usize,
     /// Embedded metadata cache. ON by default; set `CACHE_ENABLED=false`
     /// to opt out.
     pub cache_enabled: bool,
@@ -101,22 +106,10 @@ impl Config {
             None => true,
         };
 
-        let thumb_concurrency = match non_empty(&lookup, "THUMB_CONCURRENCY") {
-            Some(v) => {
-                let parsed: usize = v.parse().map_err(|e| {
-                    AppError::Config(format!(
-                        "invalid THUMB_CONCURRENCY '{v}': {e}"
-                    ))
-                })?;
-                if parsed == 0 {
-                    return Err(AppError::Config(
-                        "THUMB_CONCURRENCY must be at least 1".to_string(),
-                    ));
-                }
-                parsed
-            }
-            None => 2,
-        };
+        let thumb_concurrency =
+            parse_positive_usize(&lookup, "THUMB_CONCURRENCY", 2)?;
+        let thumb_fetch_concurrency =
+            parse_positive_usize(&lookup, "THUMB_FETCH_CONCURRENCY", 6)?;
 
         // Embedded metadata cache: on by default, explicit opt-out.
         let cache_enabled = match non_empty(&lookup, "CACHE_ENABLED") {
@@ -163,6 +156,7 @@ impl Config {
             s3_buckets,
             read_only,
             thumb_concurrency,
+            thumb_fetch_concurrency,
             cache_enabled,
             cache_path,
             cache_ttl_secs,
@@ -170,6 +164,30 @@ impl Config {
             cache_image_max_mb,
             auth,
         })
+    }
+}
+
+fn parse_positive_usize<F>(
+    lookup: &F,
+    key: &str,
+    default: usize,
+) -> Result<usize, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match non_empty(lookup, key) {
+        Some(v) => {
+            let parsed: usize = v.parse().map_err(|e| {
+                AppError::Config(format!("invalid {key} '{v}': {e}"))
+            })?;
+            if parsed == 0 {
+                return Err(AppError::Config(format!(
+                    "{key} must be at least 1"
+                )));
+            }
+            Ok(parsed)
+        }
+        None => Ok(default),
     }
 }
 
@@ -355,6 +373,7 @@ mod tests {
         assert!(!cfg.s3_force_path_style);
         assert!(cfg.read_only);
         assert_eq!(cfg.thumb_concurrency, 2);
+        assert_eq!(cfg.thumb_fetch_concurrency, 6);
         // Embedded metadata cache is on by default.
         assert!(cfg.cache_enabled);
         assert_eq!(cfg.cache_path, "ls3c-cache.redb");
@@ -364,6 +383,22 @@ mod tests {
         assert!(!cfg.auth.enabled);
         assert_eq!(cfg.auth.session_ttl_days, 30);
         assert_eq!(cfg.auth.cookie_secure, CookieSecure::Auto);
+    }
+
+    #[test]
+    fn thumb_concurrency_zero_is_rejected() {
+        for key in ["THUMB_CONCURRENCY", "THUMB_FETCH_CONCURRENCY"] {
+            let err =
+                Config::from_lookup(map_lookup(&[(key, "0")])).unwrap_err();
+            assert!(matches!(err, AppError::Config(_)), "{key}");
+        }
+        let cfg = Config::from_lookup(map_lookup(&[
+            ("THUMB_CONCURRENCY", "4"),
+            ("THUMB_FETCH_CONCURRENCY", "8"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.thumb_concurrency, 4);
+        assert_eq!(cfg.thumb_fetch_concurrency, 8);
     }
 
     #[test]

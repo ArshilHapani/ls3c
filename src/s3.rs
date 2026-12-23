@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{
     Client,
-    config::{Builder as S3ConfigBuilder, Region},
+    config::{Builder as S3ConfigBuilder, Region, timeout::TimeoutConfig},
     error::SdkError,
     operation::get_object::GetObjectError,
     primitives::ByteStream,
@@ -79,7 +79,20 @@ impl S3Service {
 
         let mut builder = S3ConfigBuilder::from(&shared)
             .region(region)
-            .force_path_style(cfg.s3_force_path_style);
+            .force_path_style(cfg.s3_force_path_style)
+            // Explicit, generous timeouts: fail fast on a dead endpoint
+            // (connect/first-byte) so the client can retry, but never cut
+            // off a slow multi-MB image download mid-body — the total
+            // operation timeout is disabled for that reason, and body
+            // collection has its own ceiling in the handlers.
+            .timeout_config(
+                TimeoutConfig::builder()
+                    .connect_timeout(Duration::from_secs(5))
+                    .read_timeout(Duration::from_secs(60))
+                    .operation_attempt_timeout(Duration::from_secs(180))
+                    .disable_operation_timeout()
+                    .build(),
+            );
 
         if let (Some(key), Some(secret)) =
             (&cfg.s3_access_key, &cfg.s3_access_secret)

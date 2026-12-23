@@ -341,6 +341,50 @@
     .empty { text-align: center; color: var(--muted); padding: 48px 16px; }
     .load-more-wrap { text-align: center; margin-top: 24px; }
 
+
+    /* Thumbnail loading: placeholder pulse until loaded, never a broken
+       image icon. Images start without src and are fed by the loader
+       queue below (viewport-first, bounded concurrency, retries). */
+    .thumb-wrap.thumb-loading, .list-thumb.thumb-loading {
+      animation: thumb-pulse 1.2s ease-in-out infinite;
+    }
+    @keyframes thumb-pulse {
+      0%, 100% { background: var(--surface-2); }
+      50% { background: var(--surface); }
+    }
+    img.thumb-img { opacity: 0; transition: opacity 0.18s ease; }
+    img.thumb-img.thumb-loaded { opacity: 1; }
+    .preview-status {
+      position: absolute;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%);
+      z-index: 5;
+      display: none;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: center;
+      max-width: min(92vw, 560px);
+      padding: 10px 14px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: rgba(11, 15, 23, 0.92);
+      color: var(--text);
+      font-size: 0.88rem;
+      text-align: center;
+    }
+    .preview-status.show { display: flex; }
+    .preview-spinner {
+      width: 18px; height: 18px; flex-shrink: 0;
+      border: 2px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: preview-spin 0.8s linear infinite;
+    }
+    @keyframes preview-spin { to { transform: rotate(360deg); } }
+    #lightboxImg.preview-dim { opacity: 0.35; }
+
     /* Lightbox & Media Modal */
     .modal {
       position: fixed;
@@ -575,6 +619,7 @@
       view: localStorage.getItem("ls3c_view") || "grid",
       images: [],
       lightboxIdx: -1,
+      previewToken: 0,
       touchStartX: 0,
     };
 
@@ -797,6 +842,7 @@
       });
       $("main").innerHTML = "";
       $("main").appendChild(container);
+      initThumbLoader(container);
     }
 
     async function openFolder(bucket, prefix, appendToken = null, skipPush = false) {
@@ -845,6 +891,87 @@
     function thumbUrl(key, w = 400) {
       const p = new URLSearchParams({ key, w: String(w) });
       return `/api/thumb/${encodeURIComponent(state.bucket)}?${p}`;
+    }
+
+
+    // --- Thumbnail loader -------------------------------------------------
+    // Feeds grid thumbnails viewport-first with bounded concurrency
+    // instead of firing dozens of requests at once (which queued on the
+    // server/proxy until some timed out and stayed broken forever).
+    // Failed thumbnails retry with backoff; only retries cache-bust.
+    const THUMB_MAX_CONCURRENT = 4;
+    const THUMB_MAX_ATTEMPTS = 4; // 1 initial + 3 retries
+    const thumbLoader = { active: 0, queue: [], observer: null };
+
+    function thumbRetryUrl(base, attempt) {
+      if (!attempt) return base;
+      return base + (base.includes("?") ? "&" : "?") + "_r=" + attempt;
+    }
+
+    function initThumbLoader(container) {
+      if (thumbLoader.observer) thumbLoader.observer.disconnect();
+      thumbLoader.queue = thumbLoader.queue.filter((img) => img.isConnected);
+      const imgs = container.querySelectorAll("img[data-thumb-src]");
+      if (!("IntersectionObserver" in window)) {
+        imgs.forEach((img) => queueThumb(img));
+        return;
+      }
+      thumbLoader.observer = new IntersectionObserver((entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            thumbLoader.observer.unobserve(entry.target);
+            queueThumb(entry.target);
+          }
+        });
+      }, { rootMargin: "300px" });
+      imgs.forEach((img) => thumbLoader.observer.observe(img));
+    }
+
+    function queueThumb(img, front = false) {
+      if (!img.isConnected || img.dataset.thumbQueued) return;
+      img.dataset.thumbQueued = "1";
+      if (front) thumbLoader.queue.unshift(img);
+      else thumbLoader.queue.push(img);
+      pumpThumbs();
+    }
+
+    function pumpThumbs() {
+      while (thumbLoader.active < THUMB_MAX_CONCURRENT && thumbLoader.queue.length) {
+        const img = thumbLoader.queue.shift();
+        delete img.dataset.thumbQueued;
+        if (!img.isConnected) continue;
+        loadThumb(img);
+      }
+    }
+
+    function loadThumb(img) {
+      const attempt = Number(img.dataset.attempt || 0);
+      thumbLoader.active++;
+      img.onload = () => {
+        thumbLoader.active--;
+        img.classList.add("thumb-loaded");
+        img.parentElement?.classList.remove("thumb-loading");
+        pumpThumbs();
+      };
+      img.onerror = () => {
+        thumbLoader.active--;
+        if (attempt + 1 < THUMB_MAX_ATTEMPTS && img.isConnected) {
+          img.dataset.attempt = String(attempt + 1);
+          const backoff = 1000 * Math.pow(2, attempt);
+          setTimeout(() => queueThumb(img, true), backoff);
+        } else if (img.isConnected) {
+          // Final failure: show a clean placeholder icon, not a broken
+          // image. The card still opens the preview (with its own
+          // retry/fallback chain) on click.
+          const wrap = img.parentElement;
+          if (wrap) {
+            wrap.classList.remove("thumb-loading");
+            wrap.innerHTML = `<div class="icon-badge">🖼️</div>`;
+          }
+        }
+        pumpThumbs();
+      };
+      img.src = thumbRetryUrl(img.dataset.thumbSrc, attempt);
     }
 
     function renderObjects() {
@@ -914,13 +1041,13 @@
 
         const iconText = isVid ? "🎬" : (isAud ? "🎵" : (isPdf ? "📕" : "📄"));
         const previewHtml = isImg
-          ? `<img src="${thumbUrl(f.key, isList ? 128 : (state.view === "compact" ? 256 : 400))}" loading="lazy" alt="" />`
+          ? `<img class="thumb-img" data-thumb-src="${thumbUrl(f.key, isList ? 128 : (state.view === "compact" ? 256 : 400))}" loading="lazy" decoding="async" fetchpriority="low" alt="" />`
           : (isList ? iconText : `<div class="icon-badge">${iconText}</div>`);
         const metaText = `${fmtBytes(f.size)} · ${fmtDate(f.last_modified)}`;
 
         if (isList) {
           el.innerHTML = `
-            <div class="list-thumb">${previewHtml}</div>
+            <div class="list-thumb${isImg ? " thumb-loading" : ""}">${previewHtml}</div>
             <div class="list-main">
               <div class="list-name"></div>
               <div class="list-sub">${metaText}</div>
@@ -936,7 +1063,7 @@
         } else {
           el.innerHTML = `
             <button class="card-menu-btn" type="button" title="More actions">⋯</button>
-            <div class="thumb-wrap">${previewHtml}</div>
+            <div class="thumb-wrap${isImg ? " thumb-loading" : ""}">${previewHtml}</div>
             <div class="card-meta">
               <div class="card-name"></div>
               <div class="card-sub">${metaText}</div>
@@ -1127,12 +1254,120 @@
     }
 
     function preloadNeighbours(idx) {
-      [-1, 1].forEach((d) => {
-        const n = state.images[(idx + d + state.images.length) % state.images.length];
-        if (!n || n === state.images[idx]) return;
-        const img = new Image();
-        img.src = /\.(gif|svg)$/i.test(n.name) ? objectUrl(n.key) : thumbUrl(n.key, 1200);
-      });
+      // Delayed so neighbour preloads never compete with the preview the
+      // user is actually waiting for.
+      setTimeout(() => {
+        if (state.lightboxIdx !== idx) return;
+        [-1, 1].forEach((d) => {
+          const n = state.images[(idx + d + state.images.length) % state.images.length];
+          if (!n || n === state.images[idx]) return;
+          const img = new Image();
+          img.src = /\.(gif|svg)$/i.test(n.name) ? objectUrl(n.key) : thumbUrl(n.key, 1200);
+        });
+      }, 1500);
+    }
+
+    // Preview loading with retry + fallback: large preview first, retry
+    // it, then fall back to the (usually cached) grid thumbnail shown in
+    // the preview with a clear notice and Retry / Open original actions.
+    // The preview must never end as a dead broken image.
+    function setPreviewStatus(html) {
+      const el = $("previewStatus");
+      if (!el) return;
+      if (!html) {
+        el.className = "preview-status";
+        el.innerHTML = "";
+        return;
+      }
+      el.className = "preview-status show";
+      el.innerHTML = html;
+    }
+
+    function loadPreviewChain(item, attempts, token, onDone) {
+      const img = $("lightboxImg");
+      if (!img) return;
+      let i = 0;
+      const tryNext = () => {
+        if (token !== state.previewToken) return;
+        if (i >= attempts.length) {
+          img.classList.add("preview-dim");
+          setPreviewStatus(
+            `<span>Preview failed to load.</span>` +
+            `<button type="button" id="previewRetryBtn">Retry</button>` +
+            `<button type="button" id="previewOrigBtn">Open original</button>`
+          );
+          $("previewRetryBtn").onclick = (e) => {
+            e.stopPropagation();
+            loadPreviewChain(item, attempts, token, onDone);
+          };
+          $("previewOrigBtn").onclick = (e) => {
+            e.stopPropagation();
+            window.open(objectUrl(item.key), "_blank");
+          };
+          if (onDone) onDone(false);
+          return;
+        }
+        const attempt = attempts[i++];
+        setPreviewStatus(
+          `<span class="preview-spinner" aria-hidden="true"></span><span>${attempt.loadingText}</span>`
+        );
+        img.classList.add("preview-dim");
+        img.onload = () => {
+          if (token !== state.previewToken) return;
+          img.classList.remove("preview-dim");
+          if (attempt.fallbackNotice) {
+            setPreviewStatus(
+              `<span>${attempt.fallbackNotice}</span>` +
+              `<button type="button" id="previewRetryBtn">Retry full preview</button>` +
+              `<button type="button" id="previewOrigBtn">Open original</button>`
+            );
+            $("previewRetryBtn").onclick = (e) => {
+              e.stopPropagation();
+              loadPreviewChain(item, attempts, token, onDone);
+            };
+            $("previewOrigBtn").onclick = (e) => {
+              e.stopPropagation();
+              window.open(objectUrl(item.key), "_blank");
+            };
+          } else {
+            setPreviewStatus("");
+          }
+          applyZoom();
+          if (onDone) onDone(true);
+        };
+        img.onerror = () => {
+          if (token !== state.previewToken) return;
+          const backoff = 800 * Math.pow(2, i - 1);
+          setTimeout(tryNext, Math.min(backoff, 4000));
+        };
+        img.src = attempt.src;
+      };
+      tryNext();
+    }
+
+    function previewAttempts(item) {
+      const keepRaw = /\.(gif|svg)$/i.test(item.name);
+      if (keepRaw) {
+        return [
+          { src: objectUrl(item.key), loadingText: "Loading preview..." },
+          { src: thumbRetryUrl(objectUrl(item.key), 1), loadingText: "Retrying preview..." },
+          {
+            src: thumbUrl(item.key, 1200),
+            loadingText: "Loading smaller preview...",
+            fallbackNotice: "Showing a smaller preview — the original failed to load.",
+          },
+        ];
+      }
+      return [
+        { src: thumbUrl(item.key, 1200), loadingText: "Loading preview..." },
+        { src: thumbRetryUrl(thumbUrl(item.key, 1200), 1), loadingText: "Retrying preview..." },
+        { src: thumbRetryUrl(thumbUrl(item.key, 1200), 2), loadingText: "Retrying preview..." },
+        {
+          src: thumbUrl(item.key, 400),
+          loadingText: "Loading smaller preview...",
+          fallbackNotice: "Showing a smaller preview — the full preview failed to load.",
+        },
+      ];
     }
 
     function openLightbox(idx) {
@@ -1140,7 +1375,6 @@
       state.lightboxIdx = idx;
       const item = state.images[idx];
       const keepRaw = /\.(gif|svg)$/i.test(item.name);
-      const previewSrc = keepRaw ? objectUrl(item.key) : thumbUrl(item.key, 1200);
       $("modalTitle").textContent = item.name;
       $("viewerCounter").textContent = `${idx + 1} / ${state.images.length}`;
       $("viewerCounter").style.display = "inline";
@@ -1153,17 +1387,34 @@
       $("modalStage").classList.add("viewer-active");
       $("modalStage").innerHTML = `
         <button class="nav-btn prev" id="prevImgBtn" aria-label="Previous image">‹</button>
-        <img id="lightboxImg" src="${previewSrc}" alt="${item.name.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;")}" draggable="false" />
+        <img id="lightboxImg" alt="${item.name.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;")}" draggable="false" />
         <button class="nav-btn next" id="nextImgBtn" aria-label="Next image">›</button>
+        <div class="preview-status" id="previewStatus" role="status" aria-live="polite"></div>
       `;
       resetZoom();
-      preloadNeighbours(idx);
+      const token = ++state.previewToken;
+      loadPreviewChain(item, previewAttempts(item), token, (ok) => {
+        if (ok) preloadNeighbours(idx);
+      });
       $("origBtn").onclick = () => {
         $("origBtn").disabled = true;
         $("origBtn").textContent = "Loading...";
-        const img = $("lightboxImg");
-        img.onload = () => { $("origBtn").style.display = "none"; applyZoom(); };
-        img.src = objectUrl(item.key);
+        const origToken = ++state.previewToken;
+        loadPreviewChain(item, [
+          { src: objectUrl(item.key), loadingText: "Loading original..." },
+          { src: thumbRetryUrl(objectUrl(item.key), 1), loadingText: "Retrying original..." },
+          {
+            src: thumbUrl(item.key, 1200),
+            loadingText: "Loading preview instead...",
+            fallbackNotice: "Original failed to load — showing the preview instead.",
+          },
+        ], origToken, (ok) => {
+          $("origBtn").disabled = false;
+          $("origBtn").textContent = "Original";
+          if (ok && $("lightboxImg")?.src.includes("/api/object/")) {
+            $("origBtn").style.display = "none";
+          }
+        });
       };
       $("prevImgBtn").onclick = (e) => { e.stopPropagation(); stepLightbox(-1); };
       $("nextImgBtn").onclick = (e) => { e.stopPropagation(); stepLightbox(1); };
