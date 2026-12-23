@@ -176,9 +176,7 @@ impl CacheStore for RedbCache {
                         .collect()
                 };
                 for key in &keys {
-                    table
-                        .remove(key.as_str())
-                        .map_err(|e| e.to_string())?;
+                    table.remove(key.as_str()).map_err(|e| e.to_string())?;
                 }
             }
             write_txn.commit().map_err(|e| e.to_string())

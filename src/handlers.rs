@@ -201,9 +201,7 @@ pub async fn list_buckets(
                 creation_date: None,
             })
             .collect();
-        return Ok(Json(
-            serde_json::to_value(&buckets).unwrap_or_default(),
-        ));
+        return Ok(Json(serde_json::to_value(&buckets).unwrap_or_default()));
     }
     let key = cache::buckets_key(&state.cache_scope);
     if let Some(hit) = cached_json(&state, &key) {
@@ -380,9 +378,11 @@ fn invalidate_bucket_cache(state: &AppState, bucket: &str, key: &str) {
         &state.cache_scope,
         bucket,
     ));
-    state
-        .cache
-        .invalidate_prefix(&cache::meta_key(&state.cache_scope, bucket, key));
+    state.cache.invalidate_prefix(&cache::meta_key(
+        &state.cache_scope,
+        bucket,
+        key,
+    ));
 }
 
 pub async fn put_object(
