@@ -35,7 +35,7 @@ export function App() {
   const [viewError, setViewError] = createSignal<string | null>(null);
 
   const [filter, setFilter] = createSignal("");
-  const [newestFirst, setNewestFirst] = createSignal(false);
+  const [newestFirst, setNewestFirst] = createSignal(true);
   const [view, setView] = createSignal<ViewMode>(
     (localStorage.getItem("ls3c_view") as ViewMode) || "grid"
   );
