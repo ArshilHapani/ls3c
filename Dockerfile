@@ -1,5 +1,5 @@
-# Stage 1: Build SolidJS frontend
-FROM oven/bun:1-alpine AS frontend
+# Stage 1: Build SolidJS frontend (platform-independent static output, run on native host)
+FROM --platform=$BUILDPLATFORM oven/bun:1-alpine AS frontend
 
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/bun.lock* ./
