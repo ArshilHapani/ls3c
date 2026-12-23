@@ -5,7 +5,9 @@ use std::{
 };
 
 use bytes::Bytes;
-use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::{
+    ImageReader, Limits, codecs::jpeg::JpegEncoder, imageops::FilterType,
+};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -14,6 +16,7 @@ use crate::{
 };
 
 const MAX_SOURCE_BYTES: usize = 50 * 1024 * 1024;
+const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 const MIN_WIDTH: u32 = 64;
 const MAX_WIDTH: u32 = 1200;
 const CACHE_MAX_ENTRIES: usize = 200;
@@ -152,7 +155,7 @@ impl ThumbService {
         }
 
         let encoded = tokio::task::spawn_blocking(move || {
-            resize_to_webp_or_jpeg(&collected, clamped_w)
+            decode_and_resize(collected, clamped_w)
         })
         .await
         .map_err(|e| {
@@ -173,13 +176,44 @@ impl ThumbService {
     }
 }
 
+#[cfg(test)]
 pub fn resize_to_webp_or_jpeg(
     raw: &[u8],
     max_width: u32,
 ) -> Result<(Bytes, &'static str), AppError> {
-    let img = image::load_from_memory(raw)
-        .map_err(|e| AppError::BadRequest(format!("invalid image: {e}")))?;
+    let img = decode_image(raw)?;
+    encode_resized_jpeg(img, max_width)
+}
 
+fn decode_and_resize(
+    raw: Bytes,
+    max_width: u32,
+) -> Result<(Bytes, &'static str), AppError> {
+    let img = decode_image(&raw)?;
+    // Release compressed source buffer before resizing/encoding.
+    drop(raw);
+    encode_resized_jpeg(img, max_width)
+}
+
+fn decode_image(raw: &[u8]) -> Result<image::DynamicImage, AppError> {
+    let mut reader =
+        ImageReader::new(Cursor::new(raw))
+            .with_guessed_format()
+            .map_err(|e| AppError::BadRequest(format!("invalid image: {e}")))?;
+
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+
+    reader
+        .decode()
+        .map_err(|e| AppError::BadRequest(format!("invalid image: {e}")))
+}
+
+fn encode_resized_jpeg(
+    img: image::DynamicImage,
+    max_width: u32,
+) -> Result<(Bytes, &'static str), AppError> {
     let (w, h) = (img.width(), img.height());
     let resized = if w > max_width {
         let new_h = ((h as f64) * (max_width as f64 / w as f64))

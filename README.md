@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="static/ls3c.png" alt="ls3c logo" width="120" />
+  <img src="assets/ls3c.png" alt="ls3c logo" width="120" />
 </p>
 
 <h1 align="center">ls3c</h1>
@@ -9,19 +9,19 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="static/license-mit.svg" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="assets/license-mit.svg" alt="MIT License" /></a>
 </p>
 
 ---
 
-**ls3c** compiles into a single static-asset-embedded Rust binary with no database and no Node.js runtime. All S3 traffic is proxied server-side so your storage endpoints and credentials are never exposed to the browser.
+**ls3c** compiles into a single static-asset-embedded Rust binary with no database and no Node.js runtime in production. The SolidJS + TypeScript frontend is bundled into `static/index.html` at build time, and all S3 traffic is proxied server-side so your storage endpoints and credentials are never exposed to the browser.
 
 ## Features
 
-- **Single Binary & Tiny Footprint:** Frontend (`static/index.html`, `manifest.json`, `ls3c.png`) is embedded directly into the Rust binary. Multi-stage `Dockerfile` produces a minimal `distroless` runtime image.
+- **Single Binary & Tiny Footprint:** Modular SolidJS (`@kobalte/core` + `lucide-solid`) frontend compiled into a self-contained `static/index.html` and embedded directly into the Rust binary. Multi-stage `Dockerfile` produces a minimal `distroless` runtime image.
 - **Universal S3 Compatibility:** Works with AWS S3, Cloudflare R2, MinIO, Backblaze B2, Garage, RustFS, and any S3-compatible provider.
 - **Zero-Buffering Streaming & Media Seeking:** Streams objects directly from S3 with `Range` (`206 Partial Content`) and `ETag` / `If-None-Match` (`304 Not Modified`) support for smooth video/audio playback and caching.
-- **Bounded On-the-Fly Thumbnails:** Generates WebP/JPEG thumbnails on demand behind a `Semaphore` (`THUMB_CONCURRENCY`) so scrolling large image folders never spikes memory.
+- **Bounded On-the-Fly Thumbnails:** Generates JPEG thumbnails on demand behind a `Semaphore` (`THUMB_CONCURRENCY`) with a `256 MiB` decode memory limit, paired with a bounded-concurrency frontend loader (`IntersectionObserver`, shimmer skeletons, and automatic retries).
 - **Optional Stateless Authentication:**
   - HMAC-SHA256 signed `HttpOnly` cookies with sliding refresh (>50% TTL).
   - Constant-time credential verification (`AUTH_PASSWORD`) or Argon2id (`AUTH_PASSWORD_HASH`).
@@ -33,15 +33,15 @@
 
 **Files Grid & Thumbnails**
 
-![Files](static/screenshots/Files.png)
+![Files](assets/screenshots/Files.png)
 
 **Folder Navigation**
 
-![Folders](static/screenshots/Folders.png)
+![Folders](assets/screenshots/Folders.png)
 
 **Sign In**
 
-![Login](static/screenshots/Login.png)
+![Login](assets/screenshots/Login.png)
 
 ---
 
@@ -75,13 +75,22 @@ docker run -d \
   ls3c
 ```
 
-### Option 3: Build from Source (Cargo)
+### Option 3: Build from Source (Cargo / Make)
 
-Requires Rust (stable, edition 2024):
+Requires Rust (stable, edition 2024). If `frontend/node_modules` is present (via `bun install` in `frontend/`), `build.rs` automatically rebuilds the SolidJS frontend during `cargo run` / `cargo build`:
 
 ```sh
+cargo run
+# or
 cargo build --release
 ./target/release/ls3c
+```
+
+### Multi-Arch Docker & GHCR Push (`Makefile`)
+
+```sh
+make build-docker
+make push-image-to-ghcr GHCR_OWNER=your-username TAG=latest
 ```
 
 ---
@@ -170,9 +179,8 @@ AUTH_SESSION_TTL_DAYS=1
 ## Development
 
 ```sh
-cargo fmt -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
+make frontend-build
+make test
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.

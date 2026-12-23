@@ -7,7 +7,7 @@ services:
       - "8080:8080"
     env_file:
       - .env
-    mem_limit: 256m
+    mem_limit: 512m
     cpus: 1.0
     read_only: true
     healthcheck:

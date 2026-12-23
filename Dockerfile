@@ -1,16 +1,26 @@
-# Stage 1: Build release binary
+# Stage 1: Build SolidJS frontend
+FROM oven/bun:1-alpine AS frontend
+
+WORKDIR /app/frontend
+COPY frontend/package.json frontend/bun.lock* ./
+RUN bun install --frozen-lockfile
+COPY frontend/ ./
+RUN mkdir -p ../static && bun run build
+
+# Stage 2: Build release binary
 FROM rust:1-bookworm AS builder
 
 WORKDIR /app
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock* build.rs ./
 # Pre-cache dependencies
-RUN mkdir src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
+RUN mkdir src && echo "fn main() {}" > src/main.rs && LS3C_SKIP_FRONTEND_BUILD=1 cargo build --release && rm -rf src
 
 COPY src ./src
 COPY static ./static
-RUN touch src/main.rs && cargo build --release
+COPY --from=frontend /app/static/index.html ./static/index.html
+RUN touch src/main.rs && LS3C_SKIP_FRONTEND_BUILD=1 cargo build --release
 
-# Stage 2: Minimal runtime image
+# Stage 3: Minimal runtime image
 FROM gcr.io/distroless/cc-debian12:nonroot
 
 WORKDIR /app
