@@ -32,6 +32,21 @@ pub struct Config {
     pub s3_buckets: Option<Vec<String>>,
     pub read_only: bool,
     pub thumb_concurrency: usize,
+    /// Max concurrent source-image downloads for thumbnail generation.
+    /// Downloads are bandwidth-bound, decode is CPU-bound, so they are
+    /// bounded separately: holding a decode slot across a multi-MB S3
+    /// download serialised whole grids behind `thumb_concurrency`.
+    pub thumb_fetch_concurrency: usize,
+    /// Embedded metadata cache. ON by default; set `CACHE_ENABLED=false`
+    /// to opt out.
+    pub cache_enabled: bool,
+    pub cache_path: String,
+    pub cache_ttl_secs: u64,
+    /// Total cap (MiB) for cached thumbnail/image blobs; oldest evicted.
+    pub cache_max_mb: u64,
+    /// Per-object cap (MiB) for caching full image bytes; larger images
+    /// stream uncached. Thumbnails are always cacheable.
+    pub cache_image_max_mb: u64,
     pub auth: AuthConfig,
 }
 
@@ -91,22 +106,42 @@ impl Config {
             None => true,
         };
 
-        let thumb_concurrency = match non_empty(&lookup, "THUMB_CONCURRENCY") {
+        let thumb_concurrency =
+            parse_positive_usize(&lookup, "THUMB_CONCURRENCY", 2)?;
+        let thumb_fetch_concurrency =
+            parse_positive_usize(&lookup, "THUMB_FETCH_CONCURRENCY", 6)?;
+
+        // Embedded metadata cache: on by default, explicit opt-out.
+        let cache_enabled = match non_empty(&lookup, "CACHE_ENABLED") {
+            Some(v) => parse_bool("CACHE_ENABLED", &v)?,
+            None => true,
+        };
+
+        let cache_path = non_empty(&lookup, "CACHE_PATH")
+            .unwrap_or_else(|| "ls3c-cache.redb".to_string());
+
+        let cache_ttl_secs = match non_empty(&lookup, "CACHE_TTL_SECS") {
             Some(v) => {
-                let parsed: usize = v.parse().map_err(|e| {
+                let parsed: u64 = v.parse().map_err(|e| {
                     AppError::Config(format!(
-                        "invalid THUMB_CONCURRENCY '{v}': {e}"
+                        "invalid CACHE_TTL_SECS '{v}': {e}"
                     ))
                 })?;
                 if parsed == 0 {
                     return Err(AppError::Config(
-                        "THUMB_CONCURRENCY must be at least 1".to_string(),
+                        "CACHE_TTL_SECS must be at least 1 (use \
+                         CACHE_ENABLED=false to disable the cache)"
+                            .to_string(),
                     ));
                 }
                 parsed
             }
-            None => 2,
+            None => 60,
         };
+
+        let cache_max_mb = parse_cache_mb(&lookup, "CACHE_MAX_MB", 512)?;
+        let cache_image_max_mb =
+            parse_cache_mb(&lookup, "CACHE_IMAGE_MAX_MB", 25)?;
 
         let auth = parse_auth_config(&lookup)?;
 
@@ -121,8 +156,63 @@ impl Config {
             s3_buckets,
             read_only,
             thumb_concurrency,
+            thumb_fetch_concurrency,
+            cache_enabled,
+            cache_path,
+            cache_ttl_secs,
+            cache_max_mb,
+            cache_image_max_mb,
             auth,
         })
+    }
+}
+
+fn parse_positive_usize<F>(
+    lookup: &F,
+    key: &str,
+    default: usize,
+) -> Result<usize, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match non_empty(lookup, key) {
+        Some(v) => {
+            let parsed: usize = v.parse().map_err(|e| {
+                AppError::Config(format!("invalid {key} '{v}': {e}"))
+            })?;
+            if parsed == 0 {
+                return Err(AppError::Config(format!(
+                    "{key} must be at least 1"
+                )));
+            }
+            Ok(parsed)
+        }
+        None => Ok(default),
+    }
+}
+
+fn parse_cache_mb<F>(
+    lookup: &F,
+    key: &str,
+    default: u64,
+) -> Result<u64, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match non_empty(lookup, key) {
+        Some(v) => {
+            let parsed: u64 = v.parse().map_err(|e| {
+                AppError::Config(format!("invalid {key} '{v}': {e}"))
+            })?;
+            if parsed == 0 {
+                return Err(AppError::Config(format!(
+                    "{key} must be at least 1 (use CACHE_ENABLED=false to \
+                     disable the cache)"
+                )));
+            }
+            Ok(parsed)
+        }
+        None => Ok(default),
     }
 }
 
@@ -283,9 +373,65 @@ mod tests {
         assert!(!cfg.s3_force_path_style);
         assert!(cfg.read_only);
         assert_eq!(cfg.thumb_concurrency, 2);
+        assert_eq!(cfg.thumb_fetch_concurrency, 6);
+        // Embedded metadata cache is on by default.
+        assert!(cfg.cache_enabled);
+        assert_eq!(cfg.cache_path, "ls3c-cache.redb");
+        assert_eq!(cfg.cache_ttl_secs, 60);
+        assert_eq!(cfg.cache_max_mb, 512);
+        assert_eq!(cfg.cache_image_max_mb, 25);
         assert!(!cfg.auth.enabled);
         assert_eq!(cfg.auth.session_ttl_days, 30);
         assert_eq!(cfg.auth.cookie_secure, CookieSecure::Auto);
+    }
+
+    #[test]
+    fn thumb_concurrency_zero_is_rejected() {
+        for key in ["THUMB_CONCURRENCY", "THUMB_FETCH_CONCURRENCY"] {
+            let err =
+                Config::from_lookup(map_lookup(&[(key, "0")])).unwrap_err();
+            assert!(matches!(err, AppError::Config(_)), "{key}");
+        }
+        let cfg = Config::from_lookup(map_lookup(&[
+            ("THUMB_CONCURRENCY", "4"),
+            ("THUMB_FETCH_CONCURRENCY", "8"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.thumb_concurrency, 4);
+        assert_eq!(cfg.thumb_fetch_concurrency, 8);
+    }
+
+    #[test]
+    fn cache_can_be_disabled_and_tuned() {
+        let cfg = Config::from_lookup(map_lookup(&[
+            ("CACHE_ENABLED", "false"),
+            ("CACHE_PATH", "/data/cache.redb"),
+            ("CACHE_TTL_SECS", "15"),
+            ("CACHE_MAX_MB", "128"),
+            ("CACHE_IMAGE_MAX_MB", "10"),
+        ]))
+        .unwrap();
+        assert!(!cfg.cache_enabled);
+        assert_eq!(cfg.cache_path, "/data/cache.redb");
+        assert_eq!(cfg.cache_ttl_secs, 15);
+        assert_eq!(cfg.cache_max_mb, 128);
+        assert_eq!(cfg.cache_image_max_mb, 10);
+    }
+
+    #[test]
+    fn cache_caps_zero_are_rejected() {
+        for key in ["CACHE_MAX_MB", "CACHE_IMAGE_MAX_MB"] {
+            let err =
+                Config::from_lookup(map_lookup(&[(key, "0")])).unwrap_err();
+            assert!(matches!(err, AppError::Config(_)), "{key}");
+        }
+    }
+
+    #[test]
+    fn cache_ttl_zero_is_rejected() {
+        let err = Config::from_lookup(map_lookup(&[("CACHE_TTL_SECS", "0")]))
+            .unwrap_err();
+        assert!(matches!(err, AppError::Config(_)));
     }
 
     #[test]

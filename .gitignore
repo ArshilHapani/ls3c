@@ -4,3 +4,5 @@
 .env
 .DS_Store
 *.log
+# Embedded metadata cache (redb), created at runtime
+*.redb

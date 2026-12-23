@@ -29,6 +29,8 @@ export function ModalViewer(props: ModalViewerProps) {
   const [isFullscreen, setIsFullscreen] = createSignal(false);
   const [origState, setOrigState] = createSignal<"idle" | "loading" | "loaded">("idle");
   const [imgSrc, setImgSrc] = createSignal("");
+  const [previewError, setPreviewError] = createSignal(false);
+  const [previewAttempt, setPreviewAttempt] = createSignal(0);
 
   const [docText, setDocText] = createSignal("");
   const [docLoading, setDocLoading] = createSignal(false);
@@ -94,6 +96,8 @@ export function ModalViewer(props: ModalViewerProps) {
       const item = props.images[m.index];
       if (!item) return;
       const keepRaw = /\.(gif|svg)$/i.test(item.name);
+      setPreviewError(false);
+      setPreviewAttempt(0);
       setOrigState(keepRaw ? "loaded" : "idle");
       setImgSrc(
         keepRaw
@@ -361,10 +365,12 @@ export function ModalViewer(props: ModalViewerProps) {
             draggable={false}
             class={scale() > 1 ? (dragging() ? "zoomed dragging" : "zoomed") : ""}
             style={{
+              display: previewError() ? "none" : "block",
               transform: `translate3d(${panX()}px, ${panY()}px, 0) scale(${scale()})`,
               transition: dragging() || scale() === 1 ? "none" : "transform 0.08s ease-out",
             }}
             onLoad={() => {
+              setPreviewError(false);
               if (origState() === "loading") {
                 setOrigState("loaded");
                 const clamped = clampPan(scale(), panX(), panY());
@@ -372,7 +378,59 @@ export function ModalViewer(props: ModalViewerProps) {
                 setPanY(clamped.y);
               }
             }}
+            onError={() => {
+              const item = currentItem();
+              if (!item) return;
+              const attempt = previewAttempt();
+              if (attempt === 0) {
+                setPreviewAttempt(1);
+                setTimeout(() => {
+                  if (currentItem()?.key === item.key) {
+                    setImgSrc(thumbUrl(props.bucket, item.key, 1200));
+                  }
+                }, 800);
+              } else if (attempt === 1 && origState() !== "loaded") {
+                setPreviewAttempt(2);
+                setImgSrc(thumbUrl(props.bucket, item.key, 400));
+              } else {
+                setPreviewError(true);
+              }
+            }}
           />
+          <Show when={previewError()}>
+            <div class="center-box" style={{ margin: "auto", "text-align": "center" }}>
+              <p class="error-msg" style={{ margin: "0 0 14px" }}>
+                Failed to load image preview.
+              </p>
+              <div style={{ display: "flex", gap: "8px", "justify-content": "center" }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const item = currentItem();
+                    if (!item) return;
+                    setPreviewError(false);
+                    setPreviewAttempt(0);
+                    setImgSrc(thumbUrl(props.bucket, item.key, 1200));
+                  }}
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  class="primary"
+                  onClick={() => {
+                    const item = currentItem();
+                    if (!item) return;
+                    setPreviewError(false);
+                    setOrigState("loading");
+                    setImgSrc(objectUrl(props.bucket, item.key));
+                  }}
+                >
+                  Open original
+                </button>
+              </div>
+            </div>
+          </Show>
           <button
             class="nav-btn next"
             type="button"
