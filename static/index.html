@@ -528,7 +528,7 @@
           <button data-view="compact" title="Compact grid view">Compact</button>
           <button data-view="list" title="List view">List</button>
         </div>
-        <button id="sortBtn" title="Toggle newest-first sort">Newest first</button>
+        <button id="sortBtn" class="active" aria-pressed="true" title="Toggle newest-first sort">Newest first</button>
         <button id="logoutBtn" style="display:none">Logout</button>
       </div>
     </div>
@@ -568,7 +568,9 @@
       folders: [],
       files: [],
       nextToken: null,
-      newestFirst: false,
+      // Newest-first is the default sort; only an explicitly stored
+      // "false" (user toggled it off) overrides that on later loads.
+      newestFirst: localStorage.getItem("ls3c_newest_first") !== "false",
       filter: "",
       view: localStorage.getItem("ls3c_view") || "grid",
       images: [],
@@ -707,6 +709,7 @@
       $("uploadFolderBtn").style.display = (state.bucket && !state.readOnly) ? "inline-block" : "none";
       $("newFolderBtn").style.display = (state.bucket && !state.readOnly) ? "inline-block" : "none";
       $("sortBtn").classList.toggle("active", state.newestFirst);
+      $("sortBtn").setAttribute("aria-pressed", String(state.newestFirst));
       $("viewGroup").querySelectorAll("button").forEach((btn) => {
         btn.classList.toggle("active", btn.dataset.view === state.view);
       });
@@ -853,7 +856,14 @@
         ? state.files.filter((f) => f.name.toLowerCase().includes(q))
         : [...state.files];
       if (state.newestFirst) {
-        files.sort((a, b) => (b.last_modified || "").localeCompare(a.last_modified || ""));
+        // Newest first by last-modified. Missing/invalid timestamps sort
+        // as oldest; equal timestamps fall back to name for stability.
+        // Folders are rendered separately above files, unchanged.
+        const modifiedAt = (f) => {
+          const t = Date.parse(f.last_modified || "");
+          return Number.isNaN(t) ? -Infinity : t;
+        };
+        files.sort((a, b) => (modifiedAt(b) - modifiedAt(a)) || a.name.localeCompare(b.name));
       }
       state.images = files.filter((f) => IMAGE_EXT.test(f.name));
 
@@ -1413,6 +1423,7 @@
     });
     $("sortBtn").onclick = () => {
       state.newestFirst = !state.newestFirst;
+      localStorage.setItem("ls3c_newest_first", String(state.newestFirst));
       updateHeader();
       renderObjects();
     };
