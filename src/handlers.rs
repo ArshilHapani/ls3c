@@ -28,7 +28,7 @@ use crate::{
     config::Config,
     error::AppError,
     s3::{BucketInfo, GetObjectOutcome, S3Service},
-    thumb::{ThumbOutcome, ThumbService},
+    thumb::{ThumbMeta, ThumbOutcome, ThumbService, etag_matches},
 };
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -190,6 +190,63 @@ fn store_and_return_json<T: Serialize>(
     Json(json)
 }
 
+/// Current object metadata resolved through the TTL metadata cache (live
+/// head-object on miss). This is the validation step for blob serving: the
+/// version identity derived from it keys thumbnail/image blobs, so cached
+/// bytes are served only while S3 metadata is unchanged, and an external
+/// change is picked up once this metadata refreshes (within
+/// `CACHE_TTL_SECS`) or immediately on ls3c upload/delete invalidation.
+/// Returns `None` when metadata cannot be resolved (e.g. head not
+/// permitted); callers then fall back to live S3 serving, uncached.
+struct ResolvedMeta {
+    version: String,
+    etag: Option<String>,
+    content_type: Option<String>,
+    size: Option<i64>,
+}
+
+async fn resolve_meta(
+    state: &AppState,
+    bucket: &str,
+    key: &str,
+) -> Option<ResolvedMeta> {
+    let meta_cache_key = cache::meta_key(&state.cache_scope, bucket, key);
+    let value = match cached_json(state, &meta_cache_key) {
+        Some(Json(value)) => value,
+        None => {
+            let s3 = state.s3.as_ref()?;
+            let meta = s3.head_object(bucket, key).await.ok()?;
+            let Json(value) =
+                store_and_return_json(state, &meta_cache_key, &meta);
+            value
+        }
+    };
+    let etag = value
+        .get("etag")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let last_modified = value.get("last_modified").and_then(|v| v.as_str());
+    let size = value.get("content_length").and_then(|v| v.as_i64());
+    let content_type = value
+        .get("content_type")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Some(ResolvedMeta {
+        version: cache::object_version(etag.as_deref(), last_modified, size),
+        etag,
+        content_type,
+        size,
+    })
+}
+
+fn image_max_bytes(state: &AppState) -> u64 {
+    state.config.cache_image_max_mb.saturating_mul(1024 * 1024)
+}
+
+fn is_image_content_type(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|ct| ct.to_ascii_lowercase().starts_with("image/"))
+}
+
 pub async fn list_buckets(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, AppError> {
@@ -248,23 +305,90 @@ pub async fn get_object(
     let range = headers.get(RANGE).and_then(|v| v.to_str().ok());
     let if_none_match =
         headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok());
+    let wants_download = query
+        .download
+        .as_deref()
+        .is_some_and(|v| matches!(v, "1" | "true" | "yes"));
+
+    // Image bytes are blob-cached under a versioned key (invalidated only
+    // when S3 metadata changes). Auth middleware has already run before
+    // this handler, so cached bytes are never served unauthenticated.
+    // Non-images and oversized images keep the zero-buffering stream path.
+    if state.cache.enabled()
+        && let Some(meta) = resolve_meta(&state, &bucket, &query.key).await
+        && is_image_content_type(meta.content_type.as_deref())
+        && meta.size.is_some_and(|size| {
+            size >= 0 && (size as u64) <= image_max_bytes(&state)
+        })
+    {
+        if etag_matches(if_none_match, meta.etag.as_deref()) {
+            return not_modified_response(meta.etag.clone());
+        }
+        let blob_key = cache::blob_key(
+            &state.cache_scope,
+            "image",
+            &bucket,
+            &query.key,
+            &meta.version,
+            "orig",
+        );
+        if let Some(hit) = state.cache.get_blob(&blob_key) {
+            return blob_response(
+                hit.bytes,
+                &hit.content_type,
+                hit.etag.or(meta.etag.clone()),
+                range,
+                wants_download,
+                &query.key,
+            );
+        }
+        // Miss: fetch the full object once, cache it, then serve (slicing
+        // any requested Range from the cached bytes). Partial responses
+        // are never stored as if they were the full object.
+        let outcome = s3.get_object(&bucket, &query.key, None, None).await?;
+        return match outcome {
+            GetObjectOutcome::NotModified { etag } => {
+                not_modified_response(etag.or(meta.etag.clone()))
+            }
+            GetObjectOutcome::Ok {
+                content_type,
+                etag,
+                body,
+                ..
+            } => {
+                let collected = body
+                    .collect()
+                    .await
+                    .map_err(|e| {
+                        AppError::S3(format!("failed reading image body: {e}"))
+                    })?
+                    .into_bytes();
+                if (collected.len() as u64) <= image_max_bytes(&state) {
+                    state.cache.put_blob(
+                        &blob_key,
+                        &content_type,
+                        etag.as_deref().or(meta.etag.as_deref()),
+                        &collected,
+                    );
+                }
+                blob_response(
+                    collected.to_vec(),
+                    &content_type,
+                    etag.or(meta.etag.clone()),
+                    range,
+                    wants_download,
+                    &query.key,
+                )
+            }
+        };
+    }
 
     let outcome = s3
         .get_object(&bucket, &query.key, range, if_none_match)
         .await?;
 
     match outcome {
-        GetObjectOutcome::NotModified { etag } => {
-            let mut builder = Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header(CACHE_CONTROL, "private, max-age=3600");
-            if let Some(tag) = etag {
-                builder = builder.header(ETAG, tag);
-            }
-            builder
-                .body(Body::empty())
-                .map_err(|e| AppError::Internal(e.to_string()))
-        }
+        GetObjectOutcome::NotModified { etag } => not_modified_response(etag),
         GetObjectOutcome::Ok {
             is_partial,
             content_type,
@@ -294,20 +418,10 @@ pub async fn get_object(
             if let Some(cr) = content_range {
                 builder = builder.header(CONTENT_RANGE, cr);
             }
-            let wants_download = query
-                .download
-                .as_deref()
-                .is_some_and(|v| matches!(v, "1" | "true" | "yes"));
             if wants_download {
-                let filename = query
-                    .key
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("download")
-                    .replace('"', "_");
                 builder = builder.header(
                     CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{filename}\""),
+                    download_disposition(&query.key),
                 );
             }
 
@@ -316,6 +430,131 @@ pub async fn get_object(
                 .body(Body::from_stream(stream))
                 .map_err(|e| AppError::Internal(e.to_string()))
         }
+    }
+}
+
+fn not_modified_response(etag: Option<String>) -> Result<Response, AppError> {
+    let mut builder = Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(CACHE_CONTROL, "private, max-age=3600");
+    if let Some(tag) = etag {
+        builder = builder.header(ETAG, tag);
+    }
+    builder
+        .body(Body::empty())
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+fn download_disposition(key: &str) -> String {
+    let filename = key
+        .rsplit('/')
+        .next()
+        .unwrap_or("download")
+        .replace('"', "_");
+    format!("attachment; filename=\"{filename}\"")
+}
+
+/// Serve full cached/fetched image bytes, honouring a single Range request
+/// by slicing. Unparseable or multi-range headers fall back to a full 200
+/// (valid HTTP behaviour); unsatisfiable ranges return 416.
+fn blob_response(
+    bytes: Vec<u8>,
+    content_type: &str,
+    etag: Option<String>,
+    range: Option<&str>,
+    wants_download: bool,
+    key: &str,
+) -> Result<Response, AppError> {
+    let total = bytes.len() as u64;
+    let (status, slice, content_range) = match range.and_then(parse_range) {
+        Some((start, end)) => {
+            let (start, end) = resolve_range(start, end, total)
+                .ok_or(AppError::RangeNotSatisfiable)?;
+            (
+                StatusCode::PARTIAL_CONTENT,
+                bytes[start as usize..=end as usize].to_vec(),
+                Some(format!("bytes {start}-{end}/{total}")),
+            )
+        }
+        None => (StatusCode::OK, bytes, None),
+    };
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, content_type.to_string())
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CACHE_CONTROL, "private, max-age=3600")
+        .header(CONTENT_LENGTH, slice.len().to_string());
+    if let Some(tag) = etag {
+        builder = builder.header(ETAG, tag);
+    }
+    if let Some(cr) = content_range {
+        builder = builder.header(CONTENT_RANGE, cr);
+    }
+    if wants_download {
+        builder =
+            builder.header(CONTENT_DISPOSITION, download_disposition(key));
+    }
+    builder
+        .body(Body::from(slice))
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// Parse a single `bytes=start-end`, `bytes=start-` or `bytes=-suffix`
+/// range. Returns `(start, end)` with `None` for the open side; multi-range
+/// and malformed headers return `None` (serve full body instead).
+fn parse_range(header: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    let parse = |s: &str| -> Option<Option<u64>> {
+        let s = s.trim();
+        if s.is_empty() {
+            Some(None)
+        } else {
+            s.parse::<u64>().ok().map(Some)
+        }
+    };
+    match (parse(start)?, parse(end)?) {
+        (None, None) => None,
+        pair => Some(pair),
+    }
+}
+
+/// Resolve a parsed range against the total length into inclusive bounds.
+fn resolve_range(
+    start: Option<u64>,
+    end: Option<u64>,
+    total: u64,
+) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    match (start, end) {
+        (Some(start), Some(end)) => {
+            if start > end || start >= total {
+                None
+            } else {
+                Some((start, end.min(total - 1)))
+            }
+        }
+        (Some(start), None) => {
+            if start >= total {
+                None
+            } else {
+                Some((start, total - 1))
+            }
+        }
+        (None, Some(suffix)) => {
+            if suffix == 0 {
+                None
+            } else {
+                Some((total.saturating_sub(suffix), total - 1))
+            }
+        }
+        (None, None) => None,
     }
 }
 
@@ -334,9 +573,32 @@ pub async fn get_thumb(
     let if_none_match =
         headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok());
 
+    let meta = if state.cache.enabled() {
+        resolve_meta(&state, &bucket, &query.key)
+            .await
+            .map(|meta| ThumbMeta {
+                version: meta.version,
+                etag: meta.etag,
+                content_type: meta.content_type,
+                size: meta.size,
+            })
+    } else {
+        None
+    };
+
     let outcome = state
         .thumb
-        .generate(s3, &bucket, &query.key, width, if_none_match)
+        .generate(
+            s3,
+            state.cache.as_ref(),
+            &state.cache_scope,
+            image_max_bytes(&state),
+            &bucket,
+            &query.key,
+            width,
+            if_none_match,
+            meta,
+        )
         .await?;
 
     match outcome {
@@ -383,6 +645,19 @@ fn invalidate_bucket_cache(state: &AppState, bucket: &str, key: &str) {
         bucket,
         key,
     ));
+    // Drop the object's thumbnail/image blobs across widths and versions.
+    // (Versioned keys would orphan them anyway; explicit removal reclaims
+    // the space immediately.)
+    for kind in ["thumb", "image"] {
+        state
+            .cache
+            .invalidate_blob_prefix(&cache::blob_object_prefix(
+                &state.cache_scope,
+                kind,
+                bucket,
+                key,
+            ));
+    }
 }
 
 pub async fn put_object(
@@ -402,7 +677,6 @@ pub async fn put_object(
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     s3.put_object(&bucket, &query.key, content_type, body)
         .await?;
-    state.thumb.invalidate(&bucket, &query.key);
     invalidate_bucket_cache(&state, &bucket, &query.key);
     Ok(StatusCode::CREATED)
 }
@@ -420,7 +694,6 @@ pub async fn delete_object(
     }
     let s3 = require_s3(&state)?;
     s3.delete_object(&bucket, &query.key).await?;
-    state.thumb.invalidate(&bucket, &query.key);
     invalidate_bucket_cache(&state, &bucket, &query.key);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -447,4 +720,39 @@ fn require_s3(state: &AppState) -> Result<&S3Service, AppError> {
         .s3
         .as_ref()
         .ok_or_else(|| AppError::Internal("S3 client not initialized".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_parsing_and_resolution() {
+        assert_eq!(parse_range("bytes=0-99"), Some((Some(0), Some(99))));
+        assert_eq!(parse_range("bytes=100-"), Some((Some(100), None)));
+        assert_eq!(parse_range("bytes=-50"), Some((None, Some(50))));
+        assert_eq!(parse_range("bytes=0-1,5-6"), None);
+        assert_eq!(parse_range("items=0-1"), None);
+        assert_eq!(parse_range("bytes=-"), None);
+
+        assert_eq!(resolve_range(Some(0), Some(99), 1000), Some((0, 99)));
+        assert_eq!(
+            resolve_range(Some(900), Some(9999), 1000),
+            Some((900, 999))
+        );
+        assert_eq!(resolve_range(Some(1000), None, 1000), None);
+        assert_eq!(resolve_range(Some(5), Some(4), 1000), None);
+        assert_eq!(resolve_range(None, Some(50), 1000), Some((950, 999)));
+        assert_eq!(resolve_range(None, Some(5000), 1000), Some((0, 999)));
+        assert_eq!(resolve_range(None, Some(0), 1000), None);
+        assert_eq!(resolve_range(Some(0), None, 0), None);
+    }
+
+    #[test]
+    fn image_content_type_detection() {
+        assert!(is_image_content_type(Some("image/jpeg")));
+        assert!(is_image_content_type(Some("Image/PNG")));
+        assert!(!is_image_content_type(Some("video/mp4")));
+        assert!(!is_image_content_type(None));
+    }
 }

@@ -8,7 +8,8 @@ services:
     env_file:
       - .env
     environment:
-      # Embedded redb metadata cache is ON by default; keep its file on
+      # Embedded redb cache (metadata + thumbnails/images) is ON by
+      # default; keep its file on
       # the named volume below so it survives container recreation.
       # Set CACHE_ENABLED=false in .env to opt out entirely.
       CACHE_PATH: /data/ls3c-cache.redb

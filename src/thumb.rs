@@ -1,14 +1,11 @@
-use std::{
-    collections::{HashMap, VecDeque},
-    io::Cursor,
-    sync::{Arc, Mutex},
-};
+use std::{io::Cursor, sync::Arc};
 
 use bytes::Bytes;
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
 use tokio::sync::Semaphore;
 
 use crate::{
+    cache::{self, CacheStore},
     error::AppError,
     s3::{GetObjectOutcome, S3Service},
 };
@@ -16,40 +13,21 @@ use crate::{
 const MAX_SOURCE_BYTES: usize = 50 * 1024 * 1024;
 const MIN_WIDTH: u32 = 64;
 const MAX_WIDTH: u32 = 1200;
-const CACHE_MAX_ENTRIES: usize = 200;
 
-#[derive(Default)]
-struct ThumbCache {
-    map: HashMap<String, (Bytes, Option<String>)>,
-    order: VecDeque<String>,
-}
-
-impl ThumbCache {
-    fn get(&self, key: &str) -> Option<(Bytes, Option<String>)> {
-        self.map.get(key).cloned()
-    }
-
-    fn insert(&mut self, key: String, val: (Bytes, Option<String>)) {
-        if let std::collections::hash_map::Entry::Occupied(mut e) =
-            self.map.entry(key.clone())
-        {
-            e.insert(val);
-            return;
-        }
-        while self.order.len() >= CACHE_MAX_ENTRIES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
-            }
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, val);
-    }
+/// Current S3 metadata for the source object, resolved by the handler
+/// (through the TTL metadata cache) before thumbnail serving. The version
+/// identity is what keys the persistent thumbnail blob: unchanged metadata
+/// serves cached bytes with no TTL, changed metadata misses and refetches.
+pub struct ThumbMeta {
+    pub version: String,
+    pub etag: Option<String>,
+    pub content_type: Option<String>,
+    pub size: Option<i64>,
 }
 
 #[derive(Clone)]
 pub struct ThumbService {
     semaphore: Arc<Semaphore>,
-    cache: Arc<Mutex<ThumbCache>>,
 }
 
 pub enum ThumbOutcome {
@@ -58,7 +36,7 @@ pub enum ThumbOutcome {
     },
     Ok {
         bytes: Bytes,
-        content_type: &'static str,
+        content_type: String,
         etag: Option<String>,
     },
 }
@@ -67,41 +45,46 @@ impl ThumbService {
     pub fn new(concurrency: usize) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(concurrency.max(1))),
-            cache: Arc::new(Mutex::new(ThumbCache::default())),
         }
     }
 
-    pub fn invalidate(&self, bucket: &str, key: &str) {
-        let prefix = format!("{bucket}/{key}@");
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.map.retain(|k, _| !k.starts_with(&prefix));
-            guard.order.retain(|k| !k.starts_with(&prefix));
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     pub async fn generate(
         &self,
         s3: &S3Service,
+        cache: &dyn CacheStore,
+        scope: &str,
+        image_max_bytes: u64,
         bucket: &str,
         key: &str,
         width: u32,
         if_none_match: Option<&str>,
+        meta: Option<ThumbMeta>,
     ) -> Result<ThumbOutcome, AppError> {
         let clamped_w = width.clamp(MIN_WIDTH, MAX_WIDTH);
-        let cache_key = format!("{bucket}/{key}@{clamped_w}");
-        if let Ok(guard) = self.cache.lock()
-            && let Some((cached_bytes, cached_etag)) = guard.get(&cache_key)
-        {
-            if let (Some(req_etag), Some(tag)) = (if_none_match, &cached_etag)
-                && req_etag.trim() == tag.as_str()
-            {
-                return Ok(ThumbOutcome::NotModified { etag: cached_etag });
+        let variant = clamped_w.to_string();
+
+        // Persistent blob cache: keyed by object version, so a hit means
+        // the S3 metadata is unchanged and bytes never expire by TTL.
+        if let Some(meta) = &meta {
+            let thumb_key = cache::blob_key(
+                scope,
+                "thumb",
+                bucket,
+                key,
+                &meta.version,
+                &variant,
+            );
+            if let Some(hit) = cache.get_blob(&thumb_key) {
+                if etag_matches(if_none_match, hit.etag.as_deref()) {
+                    return Ok(ThumbOutcome::NotModified { etag: hit.etag });
+                }
+                return Ok(ThumbOutcome::Ok {
+                    bytes: Bytes::from(hit.bytes),
+                    content_type: hit.content_type,
+                    etag: hit.etag,
+                });
             }
-            return Ok(ThumbOutcome::Ok {
-                bytes: cached_bytes,
-                content_type: "image/jpeg",
-                etag: cached_etag,
-            });
         }
 
         let raw_if_none_match =
@@ -111,66 +94,157 @@ impl ThumbService {
             AppError::Internal("thumbnail semaphore closed".into())
         })?;
 
-        let outcome = s3
-            .get_object(bucket, key, None, raw_if_none_match.as_deref())
-            .await?;
+        // Reuse cached full-image bytes as the resize source when present,
+        // avoiding an S3 GET entirely.
+        let cached_source = meta.as_ref().and_then(|meta| {
+            cache.get_blob(&cache::blob_key(
+                scope,
+                "image",
+                bucket,
+                key,
+                &meta.version,
+                "orig",
+            ))
+        });
 
-        let (etag, content_length, body) = match outcome {
-            GetObjectOutcome::NotModified { etag } => {
-                return Ok(ThumbOutcome::NotModified {
-                    etag: etag.map(|e| format_thumb_etag(&e, clamped_w)),
-                });
+        let (etag, source_bytes, source_content_type) = if let Some(source) =
+            cached_source
+        {
+            (
+                meta.as_ref().and_then(|m| m.etag.clone()),
+                Bytes::from(source.bytes),
+                Some(source.content_type),
+            )
+        } else {
+            let outcome = s3
+                .get_object(
+                    bucket,
+                    key,
+                    None,
+                    // Only forward the conditional request when we have
+                    // no version metadata to validate against; with
+                    // metadata, a blob miss means we need the bytes.
+                    if meta.is_none() {
+                        raw_if_none_match.as_deref()
+                    } else {
+                        None
+                    },
+                )
+                .await?;
+
+            let (etag, content_length, content_type, body) = match outcome {
+                GetObjectOutcome::NotModified { etag } => {
+                    return Ok(ThumbOutcome::NotModified {
+                        etag: etag.map(|e| format_thumb_etag(&e, clamped_w)),
+                    });
+                }
+                GetObjectOutcome::Ok {
+                    etag,
+                    content_length,
+                    content_type,
+                    body,
+                    ..
+                } => (etag, content_length, content_type, body),
+            };
+
+            if let Some(len) = content_length
+                && len as usize > MAX_SOURCE_BYTES
+            {
+                return Err(AppError::BadRequest(
+                    "image exceeds maximum thumbnail source size".into(),
+                ));
             }
-            GetObjectOutcome::Ok {
-                etag,
-                content_length,
-                body,
-                ..
-            } => (etag, content_length, body),
+
+            let collected = body
+                .collect()
+                .await
+                .map_err(|e| {
+                    AppError::S3(format!("failed reading image body: {e}"))
+                })?
+                .into_bytes();
+
+            if collected.len() > MAX_SOURCE_BYTES {
+                return Err(AppError::BadRequest(
+                    "image exceeds maximum thumbnail source size".into(),
+                ));
+            }
+
+            (etag, collected, Some(content_type))
         };
 
-        if let Some(len) = content_length
-            && len as usize > MAX_SOURCE_BYTES
+        // Cache the full image too when it fits the per-object cap, so the
+        // viewer and other thumbnail widths skip S3 next time.
+        if let Some(meta) = &meta
+            && (source_bytes.len() as u64) <= image_max_bytes
         {
-            return Err(AppError::BadRequest(
-                "image exceeds maximum thumbnail source size".into(),
-            ));
-        }
-
-        let collected = body
-            .collect()
-            .await
-            .map_err(|e| {
-                AppError::S3(format!("failed reading image body: {e}"))
-            })?
-            .into_bytes();
-
-        if collected.len() > MAX_SOURCE_BYTES {
-            return Err(AppError::BadRequest(
-                "image exceeds maximum thumbnail source size".into(),
-            ));
+            cache.put_blob(
+                &cache::blob_key(
+                    scope,
+                    "image",
+                    bucket,
+                    key,
+                    &meta.version,
+                    "orig",
+                ),
+                source_content_type
+                    .as_deref()
+                    .or(meta.content_type.as_deref())
+                    .unwrap_or("application/octet-stream"),
+                meta.etag.as_deref(),
+                &source_bytes,
+            );
         }
 
         let encoded = tokio::task::spawn_blocking(move || {
-            resize_to_webp_or_jpeg(&collected, clamped_w)
+            resize_to_webp_or_jpeg(&source_bytes, clamped_w)
         })
         .await
         .map_err(|e| {
             AppError::Internal(format!("thumbnail task failed: {e}"))
         })??;
 
-        let thumb_etag = etag.map(|e| format_thumb_etag(&e, clamped_w));
+        let thumb_etag =
+            etag.as_deref().map(|e| format_thumb_etag(e, clamped_w));
 
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.insert(cache_key, (encoded.0.clone(), thumb_etag.clone()));
+        if let Some(meta) = &meta {
+            cache.put_blob(
+                &cache::blob_key(
+                    scope,
+                    "thumb",
+                    bucket,
+                    key,
+                    &meta.version,
+                    &variant,
+                ),
+                encoded.1,
+                thumb_etag.as_deref(),
+                &encoded.0,
+            );
+        }
+
+        if etag_matches(if_none_match, thumb_etag.as_deref()) {
+            return Ok(ThumbOutcome::NotModified { etag: thumb_etag });
         }
 
         Ok(ThumbOutcome::Ok {
             bytes: encoded.0,
-            content_type: encoded.1,
+            content_type: encoded.1.to_string(),
             etag: thumb_etag,
         })
     }
+}
+
+/// Whether an `If-None-Match` header value matches `etag` (exact, list, or
+/// `*` forms; weak validators compared by opaque tag).
+pub fn etag_matches(if_none_match: Option<&str>, etag: Option<&str>) -> bool {
+    let (Some(header), Some(tag)) = (if_none_match, etag) else {
+        return false;
+    };
+    let tag = tag.trim().trim_start_matches("W/").trim();
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || candidate.trim_start_matches("W/").trim() == tag
+    })
 }
 
 pub fn resize_to_webp_or_jpeg(
@@ -240,18 +314,16 @@ mod tests {
     }
 
     #[test]
-    fn cache_invalidate_evicts_all_widths_for_key() {
-        let svc = ThumbService::new(1);
-        {
-            let mut guard = svc.cache.lock().unwrap();
-            guard.insert("b/img.jpg@400".into(), (Bytes::from("a"), None));
-            guard.insert("b/img.jpg@128".into(), (Bytes::from("b"), None));
-            guard.insert("b/other.jpg@400".into(), (Bytes::from("c"), None));
-        }
-        svc.invalidate("b", "img.jpg");
-        let guard = svc.cache.lock().unwrap();
-        assert!(guard.get("b/img.jpg@400").is_none());
-        assert!(guard.get("b/img.jpg@128").is_none());
-        assert!(guard.get("b/other.jpg@400").is_some());
+    fn etag_matches_exact_list_and_star() {
+        assert!(etag_matches(Some("\"abc-w400\""), Some("\"abc-w400\"")));
+        assert!(etag_matches(
+            Some("\"other\", \"abc-w400\""),
+            Some("\"abc-w400\"")
+        ));
+        assert!(etag_matches(Some("*"), Some("\"abc\"")));
+        assert!(etag_matches(Some("W/\"abc\""), Some("\"abc\"")));
+        assert!(!etag_matches(Some("\"abc-w128\""), Some("\"abc-w400\"")));
+        assert!(!etag_matches(None, Some("\"abc\"")));
+        assert!(!etag_matches(Some("\"abc\""), None));
     }
 }

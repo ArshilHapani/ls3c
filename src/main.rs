@@ -214,6 +214,8 @@ mod tests {
             cache_enabled: false,
             cache_path: "ls3c-cache.redb".into(),
             cache_ttl_secs: 60,
+            cache_max_mb: 512,
+            cache_image_max_mb: 25,
             auth: AuthConfig {
                 enabled: auth_enabled,
                 username: auth_enabled.then(|| "admin".into()),
