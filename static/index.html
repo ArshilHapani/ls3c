@@ -901,6 +901,7 @@
     // Failed thumbnails retry with backoff; only retries cache-bust.
     const THUMB_MAX_CONCURRENT = 4;
     const THUMB_MAX_ATTEMPTS = 4; // 1 initial + 3 retries
+    const THUMB_LOAD_TIMEOUT_MS = 30000;
     const thumbLoader = { active: 0, queue: [], observer: null };
 
     function thumbRetryUrl(base, attempt) {
@@ -947,15 +948,26 @@
     function loadThumb(img) {
       const attempt = Number(img.dataset.attempt || 0);
       thumbLoader.active++;
-      img.onload = () => {
+      // Settle exactly once: whichever of load, error, or the timeout
+      // fires first releases the loader slot; late events are ignored,
+      // so a hanging request can neither stall a slot forever nor
+      // double-release / double-retry.
+      let settled = false;
+      const timer = setTimeout(() => {
+        settle(false);
+        // Abort the hanging request so it stops holding a connection;
+        // any error this triggers is ignored via `settled` above.
+        img.removeAttribute("src");
+      }, THUMB_LOAD_TIMEOUT_MS);
+      function settle(ok) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         thumbLoader.active--;
-        img.classList.add("thumb-loaded");
-        img.parentElement?.classList.remove("thumb-loading");
-        pumpThumbs();
-      };
-      img.onerror = () => {
-        thumbLoader.active--;
-        if (attempt + 1 < THUMB_MAX_ATTEMPTS && img.isConnected) {
+        if (ok) {
+          img.classList.add("thumb-loaded");
+          img.parentElement?.classList.remove("thumb-loading");
+        } else if (attempt + 1 < THUMB_MAX_ATTEMPTS && img.isConnected) {
           img.dataset.attempt = String(attempt + 1);
           const backoff = 1000 * Math.pow(2, attempt);
           setTimeout(() => queueThumb(img, true), backoff);
@@ -970,7 +982,9 @@
           }
         }
         pumpThumbs();
-      };
+      }
+      img.onload = () => settle(true);
+      img.onerror = () => settle(false);
       img.src = thumbRetryUrl(img.dataset.thumbSrc, attempt);
     }
 
@@ -1107,6 +1121,11 @@
         wrap.appendChild(btn);
         $("main").appendChild(wrap);
       }
+
+      // Grid/list thumbnails carry data-thumb-src with no src until the
+      // loader assigns it; without this call folder views never request
+      // thumbnails at all (blank placeholders, no server traffic).
+      initThumbLoader(container);
     }
 
     function closeAllFileMenus() {

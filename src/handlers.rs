@@ -79,8 +79,11 @@ pub struct ThumbQuery {
     pub w: Option<u32>,
 }
 
-pub async fn index() -> Html<&'static str> {
-    Html(INDEX_HTML)
+pub async fn index() -> impl IntoResponse {
+    // The index embeds all JS/CSS; no-cache forces revalidation so a
+    // deployed fix can't be masked by heuristic browser caching
+    // (notably Safari). Thumbnail/image API caching is unchanged.
+    ([(CACHE_CONTROL, "no-cache")], Html(INDEX_HTML))
 }
 
 pub async fn manifest() -> impl IntoResponse {
@@ -755,6 +758,35 @@ mod tests {
         assert_eq!(resolve_range(None, Some(5000), 1000), Some((0, 999)));
         assert_eq!(resolve_range(None, Some(0), 1000), None);
         assert_eq!(resolve_range(Some(0), None, 0), None);
+    }
+
+    #[tokio::test]
+    async fn index_is_served_no_cache() {
+        let res = index().await.into_response();
+        assert_eq!(res.headers().get(CACHE_CONTROL).unwrap(), "no-cache");
+    }
+
+    #[test]
+    fn render_objects_initializes_thumb_loader() {
+        // Regression: grid thumbnails have data-thumb-src and no src
+        // until initThumbLoader assigns it. renderObjects must call it
+        // after appending the container, or folder-view thumbnails are
+        // never requested (blank placeholders, no server traffic).
+        let start = INDEX_HTML
+            .find("function renderObjects()")
+            .expect("renderObjects exists");
+        let end = INDEX_HTML[start..]
+            .find("function closeAllFileMenus()")
+            .expect("renderObjects is followed by closeAllFileMenus")
+            + start;
+        let body = &INDEX_HTML[start..end];
+        let append = body
+            .find(r#"$("main").appendChild(container);"#)
+            .expect("container is appended");
+        let init = body
+            .find("initThumbLoader(container);")
+            .expect("renderObjects initializes the thumbnail loader");
+        assert!(init > append, "loader init must follow container append");
     }
 
     #[test]
