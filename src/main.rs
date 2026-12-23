@@ -1,4 +1,5 @@
 mod auth;
+mod cache;
 mod config;
 mod error;
 mod handlers;
@@ -22,6 +23,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     auth::{RateLimiter, require_auth},
+    cache::{build_cache, scope_fingerprint},
     config::Config,
     handlers::AppState,
     s3::S3Service,
@@ -57,11 +59,14 @@ async fn main() {
     }
 
     let s3 = S3Service::from_config(&cfg).await;
+    let cache = build_cache(&cfg);
     let state = AppState {
         config: Arc::clone(&cfg),
         s3: Some(s3),
         thumb: ThumbService::new(cfg.thumb_concurrency),
         rate_limiter: RateLimiter::new(),
+        cache_scope: scope_fingerprint(&cfg),
+        cache,
     };
 
     let app = build_router(state);
@@ -75,6 +80,7 @@ async fn main() {
         force_path_style = cfg.s3_force_path_style,
         static_creds = cfg.s3_access_key.is_some(),
         auth_enabled = cfg.auth.enabled,
+        cache_enabled = cfg.cache_enabled,
         "starting ls3c server"
     );
 
@@ -188,7 +194,10 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::config::{AuthConfig, CookieSecure};
+    use crate::{
+        cache::DisabledCache,
+        config::{AuthConfig, CookieSecure},
+    };
 
     fn test_state(auth_enabled: bool) -> AppState {
         let cfg = Config {
@@ -202,6 +211,9 @@ mod tests {
             s3_buckets: None,
             read_only: true,
             thumb_concurrency: 2,
+            cache_enabled: false,
+            cache_path: "ls3c-cache.redb".into(),
+            cache_ttl_secs: 60,
             auth: AuthConfig {
                 enabled: auth_enabled,
                 username: auth_enabled.then(|| "admin".into()),
@@ -217,6 +229,8 @@ mod tests {
             s3: None,
             thumb: ThumbService::new(2),
             rate_limiter: RateLimiter::new(),
+            cache: Arc::new(DisabledCache),
+            cache_scope: "test-scope".into(),
         }
     }
 

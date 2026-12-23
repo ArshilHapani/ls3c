@@ -22,6 +22,10 @@ image = { version = "0.25", default-features = false, features = [
     "gif",
 ] }
 rand = "0.8"
+# Embedded metadata cache (pure Rust, single file; on by default,
+# CACHE_ENABLED=false to opt out). Chosen over RocksDB to keep the
+# single-binary / distroless build free of a heavy C++ dependency.
+redb = "5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

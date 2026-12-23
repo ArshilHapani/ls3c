@@ -32,6 +32,11 @@ pub struct Config {
     pub s3_buckets: Option<Vec<String>>,
     pub read_only: bool,
     pub thumb_concurrency: usize,
+    /// Embedded metadata cache. ON by default; set `CACHE_ENABLED=false`
+    /// to opt out.
+    pub cache_enabled: bool,
+    pub cache_path: String,
+    pub cache_ttl_secs: u64,
     pub auth: AuthConfig,
 }
 
@@ -108,6 +113,34 @@ impl Config {
             None => 2,
         };
 
+        // Embedded metadata cache: on by default, explicit opt-out.
+        let cache_enabled = match non_empty(&lookup, "CACHE_ENABLED") {
+            Some(v) => parse_bool("CACHE_ENABLED", &v)?,
+            None => true,
+        };
+
+        let cache_path = non_empty(&lookup, "CACHE_PATH")
+            .unwrap_or_else(|| "ls3c-cache.redb".to_string());
+
+        let cache_ttl_secs = match non_empty(&lookup, "CACHE_TTL_SECS") {
+            Some(v) => {
+                let parsed: u64 = v.parse().map_err(|e| {
+                    AppError::Config(format!(
+                        "invalid CACHE_TTL_SECS '{v}': {e}"
+                    ))
+                })?;
+                if parsed == 0 {
+                    return Err(AppError::Config(
+                        "CACHE_TTL_SECS must be at least 1 (use \
+                         CACHE_ENABLED=false to disable the cache)"
+                            .to_string(),
+                    ));
+                }
+                parsed
+            }
+            None => 60,
+        };
+
         let auth = parse_auth_config(&lookup)?;
 
         Ok(Self {
@@ -121,6 +154,9 @@ impl Config {
             s3_buckets,
             read_only,
             thumb_concurrency,
+            cache_enabled,
+            cache_path,
+            cache_ttl_secs,
             auth,
         })
     }
@@ -283,9 +319,33 @@ mod tests {
         assert!(!cfg.s3_force_path_style);
         assert!(cfg.read_only);
         assert_eq!(cfg.thumb_concurrency, 2);
+        // Embedded metadata cache is on by default.
+        assert!(cfg.cache_enabled);
+        assert_eq!(cfg.cache_path, "ls3c-cache.redb");
+        assert_eq!(cfg.cache_ttl_secs, 60);
         assert!(!cfg.auth.enabled);
         assert_eq!(cfg.auth.session_ttl_days, 30);
         assert_eq!(cfg.auth.cookie_secure, CookieSecure::Auto);
+    }
+
+    #[test]
+    fn cache_can_be_disabled_and_tuned() {
+        let cfg = Config::from_lookup(map_lookup(&[
+            ("CACHE_ENABLED", "false"),
+            ("CACHE_PATH", "/data/cache.redb"),
+            ("CACHE_TTL_SECS", "15"),
+        ]))
+        .unwrap();
+        assert!(!cfg.cache_enabled);
+        assert_eq!(cfg.cache_path, "/data/cache.redb");
+        assert_eq!(cfg.cache_ttl_secs, 15);
+    }
+
+    #[test]
+    fn cache_ttl_zero_is_rejected() {
+        let err = Config::from_lookup(map_lookup(&[("CACHE_TTL_SECS", "0")]))
+            .unwrap_err();
+        assert!(matches!(err, AppError::Config(_)));
     }
 
     #[test]

@@ -24,12 +24,10 @@ use crate::{
         extract_client_ip, is_authenticated, is_request_secure, sign_token,
         unix_now, verify_credentials,
     },
+    cache::{self, CacheStore},
     config::Config,
     error::AppError,
-    s3::{
-        BucketInfo, GetObjectOutcome, ListObjectsResult, ObjectMetadata,
-        S3Service,
-    },
+    s3::{BucketInfo, GetObjectOutcome, S3Service},
     thumb::{ThumbOutcome, ThumbService},
 };
 
@@ -43,6 +41,10 @@ pub struct AppState {
     pub s3: Option<S3Service>,
     pub thumb: ThumbService,
     pub rate_limiter: RateLimiter,
+    /// Embedded metadata cache adapter (on by default; see `cache` module).
+    pub cache: Arc<dyn CacheStore>,
+    /// Fingerprint of the configured S3 connection, scoping cache keys.
+    pub cache_scope: String,
 }
 
 #[derive(Serialize)]
@@ -167,35 +169,69 @@ pub async fn logout(
     res
 }
 
+/// Return a cached JSON payload for `key`, if present and unexpired.
+fn cached_json(state: &AppState, key: &str) -> Option<Json<serde_json::Value>> {
+    let raw = state.cache.get(key)?;
+    serde_json::from_slice::<serde_json::Value>(&raw)
+        .ok()
+        .map(Json)
+}
+
+/// Serialize `value` as JSON, store it in the cache, and return it.
+fn store_and_return_json<T: Serialize>(
+    state: &AppState,
+    key: &str,
+    value: &T,
+) -> Json<serde_json::Value> {
+    let json = serde_json::to_value(value).unwrap_or_default();
+    if let Ok(raw) = serde_json::to_vec(&json) {
+        state.cache.put(key, &raw, state.config.cache_ttl_secs);
+    }
+    Json(json)
+}
+
 pub async fn list_buckets(
     State(state): State<AppState>,
-) -> Result<Json<Vec<BucketInfo>>, AppError> {
+) -> Result<Json<serde_json::Value>, AppError> {
     if let Some(configured) = &state.config.s3_buckets {
-        let buckets = configured
+        let buckets: Vec<BucketInfo> = configured
             .iter()
             .map(|name| BucketInfo {
                 name: name.clone(),
                 creation_date: None,
             })
             .collect();
-        return Ok(Json(buckets));
+        return Ok(Json(serde_json::to_value(&buckets).unwrap_or_default()));
+    }
+    let key = cache::buckets_key(&state.cache_scope);
+    if let Some(hit) = cached_json(&state, &key) {
+        return Ok(hit);
     }
     let s3 = require_s3(&state)?;
     let buckets = s3.list_buckets().await?;
-    Ok(Json(buckets))
+    Ok(store_and_return_json(&state, &key, &buckets))
 }
 
 pub async fn list_objects(
     State(state): State<AppState>,
     Path(bucket): Path<String>,
     Query(query): Query<ListObjectsQuery>,
-) -> Result<Json<ListObjectsResult>, AppError> {
-    let s3 = require_s3(&state)?;
+) -> Result<Json<serde_json::Value>, AppError> {
     let prefix = query.prefix.as_deref().unwrap_or("");
+    let key = cache::list_key(
+        &state.cache_scope,
+        &bucket,
+        prefix,
+        query.token.as_deref(),
+    );
+    if let Some(hit) = cached_json(&state, &key) {
+        return Ok(hit);
+    }
+    let s3 = require_s3(&state)?;
     let result = s3
         .list_objects(&bucket, prefix, query.token.as_deref())
         .await?;
-    Ok(Json(result))
+    Ok(store_and_return_json(&state, &key, &result))
 }
 
 pub async fn get_object(
@@ -335,6 +371,20 @@ pub async fn get_thumb(
     }
 }
 
+/// Drop cached listings/metadata affected by a mutation in `bucket`, so the
+/// next browse reflects the change immediately instead of after the TTL.
+fn invalidate_bucket_cache(state: &AppState, bucket: &str, key: &str) {
+    state.cache.invalidate_prefix(&cache::list_bucket_prefix(
+        &state.cache_scope,
+        bucket,
+    ));
+    state.cache.invalidate_prefix(&cache::meta_key(
+        &state.cache_scope,
+        bucket,
+        key,
+    ));
+}
+
 pub async fn put_object(
     State(state): State<AppState>,
     Path(bucket): Path<String>,
@@ -353,6 +403,7 @@ pub async fn put_object(
     s3.put_object(&bucket, &query.key, content_type, body)
         .await?;
     state.thumb.invalidate(&bucket, &query.key);
+    invalidate_bucket_cache(&state, &bucket, &query.key);
     Ok(StatusCode::CREATED)
 }
 
@@ -370,6 +421,7 @@ pub async fn delete_object(
     let s3 = require_s3(&state)?;
     s3.delete_object(&bucket, &query.key).await?;
     state.thumb.invalidate(&bucket, &query.key);
+    invalidate_bucket_cache(&state, &bucket, &query.key);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -377,13 +429,17 @@ pub async fn get_meta(
     State(state): State<AppState>,
     Path(bucket): Path<String>,
     Query(query): Query<ObjectQuery>,
-) -> Result<Json<ObjectMetadata>, AppError> {
+) -> Result<Json<serde_json::Value>, AppError> {
     if query.key.is_empty() {
         return Err(AppError::BadRequest("missing key parameter".into()));
     }
+    let key = cache::meta_key(&state.cache_scope, &bucket, &query.key);
+    if let Some(hit) = cached_json(&state, &key) {
+        return Ok(hit);
+    }
     let s3 = require_s3(&state)?;
     let meta = s3.head_object(&bucket, &query.key).await?;
-    Ok(Json(meta))
+    Ok(store_and_return_json(&state, &key, &meta))
 }
 
 fn require_s3(state: &AppState) -> Result<&S3Service, AppError> {
