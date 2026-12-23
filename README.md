@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="static/ls3c.png" alt="ls3c logo" width="120" />
+  <img src="assets/ls3c.png" alt="ls3c logo" width="120" />
 </p>
 
 <h1 align="center">ls3c</h1>
@@ -9,20 +9,20 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="static/license-mit.svg" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="assets/license-mit.svg" alt="MIT License" /></a>
 </p>
 
 ---
 
-**ls3c** compiles into a single static-asset-embedded Rust binary with no external database and no Node.js runtime. It includes an optional embedded [redb](https://docs.rs/redb) cache (metadata, thumbnails and images) that is **on by default** (set `CACHE_ENABLED=false` to disable it — see [Cache](#cache-embedded-redb-on-by-default)). All S3 traffic is proxied server-side so your storage endpoints and credentials are never exposed to the browser.
+**ls3c** compiles into a single static-asset-embedded Rust binary with no external database and no Node.js runtime in production. The SolidJS + TypeScript frontend is bundled into `static/index.html` at build time, and it includes an optional embedded [redb](https://docs.rs/redb) cache (metadata, thumbnails and images) that is **on by default** (set `CACHE_ENABLED=false` to disable it — see [Cache](#cache-embedded-redb-on-by-default)). All S3 traffic is proxied server-side so your storage endpoints and credentials are never exposed to the browser.
 
 ## Features
 
-- **Single Binary & Tiny Footprint:** Frontend (`static/index.html`, `manifest.json`, `ls3c.png`) is embedded directly into the Rust binary. Multi-stage `Dockerfile` produces a minimal `distroless` runtime image.
+- **Single Binary & Tiny Footprint:** Modular SolidJS (`@kobalte/core` + `lucide-solid`) frontend compiled into a self-contained `static/index.html` and embedded directly into the Rust binary. Multi-stage `Dockerfile` produces a minimal `distroless` runtime image.
 - **Universal S3 Compatibility:** Works with AWS S3, Cloudflare R2, MinIO, Backblaze B2, Garage, RustFS, and any S3-compatible provider.
 - **Embedded Cache (On by Default):** Bucket list, object listings, and object head metadata are cached in an embedded pure-Rust [redb](https://docs.rs/redb) file behind a pluggable storage-adapter trait, cutting repetitive S3 calls when browsing. Thumbnail bytes and full image bytes (up to `CACHE_IMAGE_MAX_MB` per image) are cached too, keyed by the object's S3 ETag/metadata so they are invalidated **only when the object's metadata changes in S3** — no TTL expiry while unchanged. Metadata entries use a short TTL (60s by default) and everything is invalidated immediately on uploads/deletes made through ls3c. Fully optional — `CACHE_ENABLED=false` turns it off. Credentials are never cached.
 - **Zero-Buffering Streaming & Media Seeking:** Streams objects directly from S3 with `Range` (`206 Partial Content`) and `ETag` / `If-None-Match` (`304 Not Modified`) support for smooth video/audio playback and caching.
-- **Bounded On-the-Fly Thumbnails:** Generates JPEG thumbnails on demand with source downloads and decode/resize bounded separately (`THUMB_FETCH_CONCURRENCY` / `THUMB_CONCURRENCY`), duplicate requests coalesced onto one generation, and lightbox previews on their own decode lane so they never queue behind a grid. The grid loads thumbnails viewport-first with bounded client concurrency and retries failures with backoff; the preview retries, then falls back to a smaller cached thumbnail with a notice and Retry / Open original actions instead of a dead broken image.
+- **Bounded On-the-Fly Thumbnails:** Generates JPEG thumbnails on demand with source downloads and decode/resize bounded separately (`THUMB_FETCH_CONCURRENCY` / `THUMB_CONCURRENCY`) and a `256 MiB` decode memory limit, duplicate requests coalesced onto one generation, and lightbox previews on their own decode lane so they never queue behind a grid. The grid loads thumbnails viewport-first with bounded client concurrency, shimmer skeletons, and automatic retries; the preview retries, then falls back to a smaller cached thumbnail with a notice and Retry / Open original actions.
 - **Optional Stateless Authentication:**
   - HMAC-SHA256 signed `HttpOnly` cookies with sliding refresh (>50% TTL).
   - Constant-time credential verification (`AUTH_PASSWORD`) or Argon2id (`AUTH_PASSWORD_HASH`).
@@ -34,15 +34,15 @@
 
 **Files Grid & Thumbnails**
 
-![Files](static/screenshots/Files.png)
+![Files](assets/screenshots/Files.png)
 
 **Folder Navigation**
 
-![Folders](static/screenshots/Folders.png)
+![Folders](assets/screenshots/Folders.png)
 
 **Sign In**
 
-![Login](static/screenshots/Login.png)
+![Login](assets/screenshots/Login.png)
 
 ---
 
@@ -86,13 +86,22 @@ The `-v` volume keeps the default-on embedded cache persistent. Without a
 writable cache location ls3c still runs — it logs a warning and falls back
 to live S3 calls (or set `CACHE_ENABLED=false` to opt out explicitly).
 
-### Option 3: Build from Source (Cargo)
+### Option 3: Build from Source (Cargo / Make)
 
-Requires Rust (stable, edition 2024):
+Requires Rust (stable, edition 2024). If `frontend/node_modules` is present (via `bun install` in `frontend/`), `build.rs` automatically rebuilds the SolidJS frontend during `cargo run` / `cargo build`:
 
 ```sh
+cargo run
+# or
 cargo build --release
 ./target/release/ls3c
+```
+
+### Multi-Arch Docker & GHCR Push (`Makefile`)
+
+```sh
+make build-docker
+make push-image-to-ghcr GHCR_OWNER=your-username TAG=latest
 ```
 
 ---
@@ -223,9 +232,8 @@ AUTH_SESSION_TTL_DAYS=1
 ## Development
 
 ```sh
-cargo fmt -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
+make frontend-build
+make test
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.

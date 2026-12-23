@@ -15,7 +15,7 @@ services:
       CACHE_PATH: /data/ls3c-cache.redb
     volumes:
       - ls3c-cache:/data
-    mem_limit: 256m
+    mem_limit: 512m
     cpus: 1.0
     read_only: true
     healthcheck:
