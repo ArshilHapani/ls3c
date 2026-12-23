@@ -17,7 +17,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, TableDefinition,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -67,14 +69,19 @@ pub struct RedbCache {
 
 impl RedbCache {
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        if let Some(parent) =
+            path.parent().filter(|p| !p.as_os_str().is_empty())
         {
             std::fs::create_dir_all(parent).map_err(|e| {
-                format!("cannot create cache directory {}: {e}", parent.display())
+                format!(
+                    "cannot create cache directory {}: {e}",
+                    parent.display()
+                )
             })?;
         }
-        let db = Database::create(path)
-            .map_err(|e| format!("cannot open cache file {}: {e}", path.display()))?;
+        let db = Database::create(path).map_err(|e| {
+            format!("cannot open cache file {}: {e}", path.display())
+        })?;
         // Create the table up front so read transactions never fail with
         // "table does not exist" on a fresh cache file.
         let write_txn = db
@@ -95,14 +102,20 @@ impl CacheStore for RedbCache {
         let read_txn = match self.db.begin_read() {
             Ok(txn) => txn,
             Err(e) => {
-                tracing::warn!(error = %e, "cache read failed; treating as miss");
+                tracing::warn!(
+                    error = %e,
+                    "cache read failed; treating as miss"
+                );
                 return None;
             }
         };
         let table = match read_txn.open_table(CACHE_TABLE) {
             Ok(table) => table,
             Err(e) => {
-                tracing::warn!(error = %e, "cache table open failed; treating as miss");
+                tracing::warn!(
+                    error = %e,
+                    "cache table open failed; treating as miss"
+                );
                 return None;
             }
         };
@@ -110,7 +123,10 @@ impl CacheStore for RedbCache {
             Ok(Some(guard)) => decode_entry(guard.value()),
             Ok(None) => None,
             Err(e) => {
-                tracing::warn!(error = %e, "cache get failed; treating as miss");
+                tracing::warn!(
+                    error = %e,
+                    "cache get failed; treating as miss"
+                );
                 None
             }
         }
@@ -136,7 +152,10 @@ impl CacheStore for RedbCache {
             write_txn.commit().map_err(|e| e.to_string())
         })();
         if let Err(e) = result {
-            tracing::warn!(error = %e, "cache put failed; continuing without caching");
+            tracing::warn!(
+                error = %e,
+                "cache put failed; continuing without caching"
+            );
         }
     }
 
@@ -165,7 +184,10 @@ impl CacheStore for RedbCache {
             write_txn.commit().map_err(|e| e.to_string())
         })();
         if let Err(e) = result {
-            tracing::warn!(error = %e, "cache invalidation failed; entries will expire by TTL");
+            tracing::warn!(
+                error = %e,
+                "cache invalidation failed; entries will expire by TTL"
+            );
         }
     }
 

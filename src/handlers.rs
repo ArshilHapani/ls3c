@@ -170,10 +170,7 @@ pub async fn logout(
 }
 
 /// Return a cached JSON payload for `key`, if present and unexpired.
-fn cached_json(
-    state: &AppState,
-    key: &str,
-) -> Option<Json<serde_json::Value>> {
+fn cached_json(state: &AppState, key: &str) -> Option<Json<serde_json::Value>> {
     let raw = state.cache.get(key)?;
     serde_json::from_slice::<serde_json::Value>(&raw)
         .ok()
