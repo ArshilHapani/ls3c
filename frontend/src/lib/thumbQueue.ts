@@ -1,3 +1,5 @@
+import { getCachedThumb, putCachedThumb } from "./thumbCache";
+
 const MAX_CONCURRENT = 4;
 const RETRY_DELAYS = [800, 2000, 4000];
 
@@ -5,21 +7,38 @@ let generation = 0;
 let active = 0;
 let queue: HTMLImageElement[] = [];
 let observer: IntersectionObserver | null = null;
+const activeObjectUrls = new Set<string>();
+
+function revokeActiveUrls(): void {
+  for (const url of activeObjectUrls) {
+    URL.revokeObjectURL(url);
+  }
+  activeObjectUrls.clear();
+}
 
 function pump(gen: number): void {
   if (gen !== generation) return;
   while (active < MAX_CONCURRENT && queue.length > 0) {
     const img = queue.shift()!;
     if (!img.isConnected || img.dataset.thumbLoaded === "1") continue;
-    startLoad(img, gen);
+    void startLoad(img, gen);
   }
 }
 
-function startLoad(img: HTMLImageElement, gen: number): void {
+function applyFallbackIcon(img: HTMLImageElement): void {
+  img.dataset.thumbState = "error";
+  const wrap = img.parentElement;
+  if (wrap) {
+    wrap.classList.remove("is-loading");
+    wrap.innerHTML = `<div class="${wrap.classList.contains("list-thumb") ? "list-fallback" : "icon-badge"}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="svg-icon svg-image"><rect x="3" y="3" width="18" height="18" rx="2.5"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg></div>`;
+  }
+}
+
+async function startLoad(img: HTMLImageElement, gen: number): Promise<void> {
   const url = img.dataset.thumbSrc;
+  const cacheKey = img.dataset.thumbCacheKey || "";
   if (!url) return;
   active += 1;
-  const attempt = Number(img.dataset.thumbAttempt || "0");
 
   const finish = () => {
     if (gen !== generation) return;
@@ -27,37 +46,71 @@ function startLoad(img: HTMLImageElement, gen: number): void {
     pump(gen);
   };
 
-  img.onload = () => {
-    img.dataset.thumbLoaded = "1";
-    img.dataset.thumbState = "loaded";
-    img.parentElement?.classList.remove("is-loading");
-    finish();
+  const assignBlob = (blob: Blob) => {
+    if (gen !== generation || !img.isConnected) {
+      finish();
+      return;
+    }
+    const objUrl = URL.createObjectURL(blob);
+    activeObjectUrls.add(objUrl);
+    img.onload = () => {
+      img.dataset.thumbLoaded = "1";
+      img.dataset.thumbState = "loaded";
+      img.parentElement?.classList.remove("is-loading");
+      finish();
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      activeObjectUrls.delete(objUrl);
+      applyFallbackIcon(img);
+      finish();
+    };
+    img.src = objUrl;
   };
 
-  img.onerror = () => {
+  try {
+    // 1. Check client-side IndexedDB soft cache first (zero server traffic).
+    if (cacheKey) {
+      const cached = await getCachedThumb(cacheKey);
+      if (gen !== generation || !img.isConnected) {
+        finish();
+        return;
+      }
+      if (cached) {
+        assignBlob(cached);
+        return;
+      }
+    }
+
+    // 2. Fetch from server and store in IndexedDB on success.
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    if (gen !== generation || !img.isConnected) {
+      finish();
+      return;
+    }
+    if (cacheKey) {
+      void putCachedThumb(cacheKey, blob);
+    }
+    assignBlob(blob);
+  } catch {
     if (gen !== generation) return;
     active = Math.max(0, active - 1);
+    const attempt = Number(img.dataset.thumbAttempt || "0");
     if (attempt < RETRY_DELAYS.length) {
       const delay = RETRY_DELAYS[attempt];
       img.dataset.thumbAttempt = String(attempt + 1);
-      img.removeAttribute("src");
       setTimeout(() => {
         if (gen !== generation || !img.isConnected) return;
         queue.push(img);
         pump(gen);
       }, delay);
     } else {
-      img.dataset.thumbState = "error";
-      const wrap = img.parentElement;
-      if (wrap) {
-        wrap.classList.remove("is-loading");
-        wrap.innerHTML = `<div class="${wrap.classList.contains("list-thumb") ? "list-fallback" : "icon-badge"}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="svg-icon svg-image"><rect x="3" y="3" width="18" height="18" rx="2.5"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg></div>`;
-      }
+      applyFallbackIcon(img);
     }
     pump(gen);
-  };
-
-  img.src = url;
+  }
 }
 
 function enqueue(img: HTMLImageElement, gen: number): void {
@@ -75,6 +128,7 @@ export function resetThumbQueue(): void {
     observer.disconnect();
     observer = null;
   }
+  revokeActiveUrls();
 }
 
 export function observeThumbnails(container: HTMLElement): void {
