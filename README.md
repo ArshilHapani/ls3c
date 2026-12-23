@@ -14,12 +14,13 @@
 
 ---
 
-**ls3c** compiles into a single static-asset-embedded Rust binary with no database and no Node.js runtime. All S3 traffic is proxied server-side so your storage endpoints and credentials are never exposed to the browser.
+**ls3c** compiles into a single static-asset-embedded Rust binary with no external database and no Node.js runtime. It includes an optional embedded [redb](https://docs.rs/redb) metadata cache that is **on by default** (set `CACHE_ENABLED=false` to disable it — see [Metadata Cache](#metadata-cache-embedded-redb-on-by-default)). All S3 traffic is proxied server-side so your storage endpoints and credentials are never exposed to the browser.
 
 ## Features
 
 - **Single Binary & Tiny Footprint:** Frontend (`static/index.html`, `manifest.json`, `ls3c.png`) is embedded directly into the Rust binary. Multi-stage `Dockerfile` produces a minimal `distroless` runtime image.
 - **Universal S3 Compatibility:** Works with AWS S3, Cloudflare R2, MinIO, Backblaze B2, Garage, RustFS, and any S3-compatible provider.
+- **Embedded Metadata Cache (On by Default):** Bucket list, object listings, and object head metadata are cached in an embedded pure-Rust [redb](https://docs.rs/redb) file behind a pluggable storage-adapter trait, cutting repetitive S3 calls when browsing. Short TTL (60s by default), invalidated immediately on uploads/deletes made through ls3c, and fully optional — `CACHE_ENABLED=false` turns it off. Credentials and object contents are never cached.
 - **Zero-Buffering Streaming & Media Seeking:** Streams objects directly from S3 with `Range` (`206 Partial Content`) and `ETag` / `If-None-Match` (`304 Not Modified`) support for smooth video/audio playback and caching.
 - **Bounded On-the-Fly Thumbnails:** Generates WebP/JPEG thumbnails on demand behind a `Semaphore` (`THUMB_CONCURRENCY`) so scrolling large image folders never spikes memory.
 - **Optional Stateless Authentication:**
@@ -63,6 +64,10 @@
    ```
 4. Open `http://localhost:8080` in your browser.
 
+The provided `docker-compose.yml` stores the embedded cache file on a named
+volume (`ls3c-cache`, mounted at `/data`) so it survives container recreation
+even with the read-only root filesystem.
+
 ### Option 2: Docker Build & Run
 
 ```sh
@@ -71,9 +76,15 @@ docker run -d \
   --name ls3c \
   -p 8080:8080 \
   --env-file .env \
+  -e CACHE_PATH=/data/ls3c-cache.redb \
+  -v ls3c-cache:/data \
   --memory=256m \
   ls3c
 ```
+
+The `-v` volume keeps the default-on embedded cache persistent. Without a
+writable cache location ls3c still runs — it logs a warning and falls back
+to live S3 calls (or set `CACHE_ENABLED=false` to opt out explicitly).
 
 ### Option 3: Build from Source (Cargo)
 
@@ -109,6 +120,33 @@ All configuration is read from environment variables with sensible defaults:
 | `S3_BUCKETS` | *(unset)* | Comma-separated bucket list for scoped keys without `ListBuckets` permission |
 | `READ_ONLY` | `true` | Enforce read-only mode (set `false` to enable upload/delete) |
 | `THUMB_CONCURRENCY` | `2` | Max concurrent thumbnail resize jobs |
+
+### Metadata Cache (Embedded redb, On by Default)
+
+The cache storage adapter is **optional and pluggable**, and it is **enabled
+by default**. It uses [redb](https://docs.rs/redb), a pure-Rust embedded
+key-value store in a single file — no external database process, and no
+heavy C++ dependency (the reason redb was chosen over RocksDB for this
+single-binary client).
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CACHE_ENABLED` | `true` | Embedded metadata cache on/off. Set `false` to disable completely and always call S3 live |
+| `CACHE_PATH` | `ls3c-cache.redb` | Cache file path (Docker Compose sets `/data/ls3c-cache.redb` on a named volume) |
+| `CACHE_TTL_SECS` | `60` | Seconds a cached metadata response stays fresh |
+
+What is cached: the bucket list, object listings (per bucket/prefix/
+continuation token), and object head metadata — as JSON, scoped by a
+fingerprint of the configured endpoint/region/access-key so different
+backends or accounts never share entries. Credentials, secrets, and object
+contents are **never** cached.
+
+Freshness: entries expire after `CACHE_TTL_SECS`, and uploads/deletes made
+through ls3c invalidate the affected bucket's listings and object metadata
+immediately. Changes made outside ls3c may take up to the TTL to appear.
+Cache failures never break requests: any cache error is treated as a miss
+and the live S3 call is made instead. Deleting the cache file is always
+safe; it is rebuilt on demand.
 
 ### Authentication (Optional)
 
