@@ -31,13 +31,24 @@
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       min-height: 100dvh;
+      /* overflow-x: hidden on html/body turns them into scroll containers
+         (overflow-y computes to auto), which breaks position: sticky on
+         the header. clip prevents horizontal overflow without creating a
+         scroll container, so the sticky navbar actually sticks. The
+         hidden line stays as a fallback for browsers without clip. */
       overflow-x: hidden;
+      overflow-x: clip;
     }
+    /* Sticky navbar + breadcrumb: stays pinned while scrolling the grid,
+       so filter/upload/view controls and breadcrumb back-navigation are
+       always reachable. z-index sits above cards/file menus (30) and
+       below the lightbox modal (50) and drop overlay (60). */
     header {
       position: sticky;
       top: 0;
-      z-index: 20;
-      background: rgba(11, 15, 23, 0.88);
+      z-index: 40;
+      background: rgba(11, 15, 23, 0.92);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
       backdrop-filter: blur(12px);
       -webkit-backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border);
@@ -440,6 +451,16 @@
         border-top: 1px solid var(--border);
       }
       .header-actions.open { display: flex !important; }
+      /* Keep the sticky header compact on small screens: breadcrumbs stay
+         on one swipeable row instead of wrapping taller as paths deepen. */
+      .breadcrumbs {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        scrollbar-width: none;
+        -webkit-overflow-scrolling: touch;
+      }
+      .breadcrumbs::-webkit-scrollbar { display: none; }
+      .crumb { white-space: nowrap; }
       .search-input { flex: 1 1 100%; width: 100%; font-size: 16px; }
       button { padding: 7px 10px; font-size: 0.82rem; }
       .view-group button { padding: 7px 9px; font-size: 0.8rem; }
