@@ -22,7 +22,7 @@
 - **Universal S3 Compatibility:** Works with AWS S3, Cloudflare R2, MinIO, Backblaze B2, Garage, RustFS, and any S3-compatible provider.
 - **Embedded Cache (On by Default):** Bucket list, object listings, and object head metadata are cached in an embedded pure-Rust [redb](https://docs.rs/redb) file behind a pluggable storage-adapter trait, cutting repetitive S3 calls when browsing. Thumbnail bytes and full image bytes (up to `CACHE_IMAGE_MAX_MB` per image) are cached too, keyed by the object's S3 ETag/metadata so they are invalidated **only when the object's metadata changes in S3** — no TTL expiry while unchanged. Metadata entries use a short TTL (60s by default) and everything is invalidated immediately on uploads/deletes made through ls3c. Fully optional — `CACHE_ENABLED=false` turns it off. Credentials are never cached.
 - **Zero-Buffering Streaming & Media Seeking:** Streams objects directly from S3 with `Range` (`206 Partial Content`) and `ETag` / `If-None-Match` (`304 Not Modified`) support for smooth video/audio playback and caching.
-- **Bounded On-the-Fly Thumbnails:** Generates WebP/JPEG thumbnails on demand behind a `Semaphore` (`THUMB_CONCURRENCY`) so scrolling large image folders never spikes memory.
+- **Bounded On-the-Fly Thumbnails:** Generates JPEG thumbnails on demand with source downloads and decode/resize bounded separately (`THUMB_FETCH_CONCURRENCY` / `THUMB_CONCURRENCY`), duplicate requests coalesced onto one generation, and lightbox previews on their own decode lane so they never queue behind a grid. The grid loads thumbnails viewport-first with bounded client concurrency and retries failures with backoff; the preview retries, then falls back to a smaller cached thumbnail with a notice and Retry / Open original actions instead of a dead broken image.
 - **Optional Stateless Authentication:**
   - HMAC-SHA256 signed `HttpOnly` cookies with sliding refresh (>50% TTL).
   - Constant-time credential verification (`AUTH_PASSWORD`) or Argon2id (`AUTH_PASSWORD_HASH`).
@@ -119,7 +119,8 @@ All configuration is read from environment variables with sensible defaults:
 | `S3_FORCE_PATH_STYLE` | `true` if `S3_ENDPOINT` is set, else `false` | Force path-style S3 requests |
 | `S3_BUCKETS` | *(unset)* | Comma-separated bucket list for scoped keys without `ListBuckets` permission |
 | `READ_ONLY` | `true` | Enforce read-only mode (set `false` to enable upload/delete) |
-| `THUMB_CONCURRENCY` | `2` | Max concurrent thumbnail resize jobs |
+| `THUMB_CONCURRENCY` | `2` | Max concurrent thumbnail decode/resize jobs (lightbox previews get one additional dedicated slot) |
+| `THUMB_FETCH_CONCURRENCY` | `6` | Max concurrent source-image downloads for thumbnail generation (bounded separately from decode, so a resize slot is never held across a multi-MB S3 download) |
 
 ### Cache (Embedded redb, On by Default)
 

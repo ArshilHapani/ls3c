@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Json,
@@ -356,13 +356,22 @@ pub async fn get_object(
                 body,
                 ..
             } => {
-                let collected = body
-                    .collect()
-                    .await
-                    .map_err(|e| {
-                        AppError::S3(format!("failed reading image body: {e}"))
-                    })?
-                    .into_bytes();
+                // Generous ceiling so a stalled S3 body fails (client
+                // retries / falls back to the thumbnail) instead of
+                // hanging the preview forever; slow 10 MB downloads on a
+                // homelab link still fit comfortably.
+                let collected = tokio::time::timeout(
+                    Duration::from_secs(180),
+                    body.collect(),
+                )
+                .await
+                .map_err(|_| {
+                    AppError::S3("timed out reading image body from S3".into())
+                })?
+                .map_err(|e| {
+                    AppError::S3(format!("failed reading image body: {e}"))
+                })?
+                .into_bytes();
                 if (collected.len() as u64) <= image_max_bytes(&state) {
                     state.cache.put_blob(
                         &blob_key,
