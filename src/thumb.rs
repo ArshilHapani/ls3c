@@ -396,8 +396,25 @@ fn decode_and_resize(
     let img = decode_image(&raw)?;
     // Release compressed source buffer before resizing/encoding.
     drop(raw);
-    encode_resized_jpeg(img, max_width)
+    let out = encode_resized_jpeg(img, max_width);
+    reclaim_heap_memory();
+    out
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn reclaim_heap_memory() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: malloc_trim(0) is thread-safe in glibc and releases unused
+    // heap pages back to the OS kernel via madvise(MADV_DONTNEED).
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn reclaim_heap_memory() {}
 
 fn decode_image(raw: &[u8]) -> Result<image::DynamicImage, AppError> {
     let mut reader =

@@ -208,6 +208,10 @@ export function ObjectBrowser(props: ObjectBrowserProps) {
               /\.svg$/i.test(f.name)
                 ? objectUrl(props.bucket, f.key)
                 : thumbUrl(props.bucket, f.key, thumbWidth());
+            const cacheKey = () =>
+              /\.svg$/i.test(f.name)
+                ? ""
+                : `${props.bucket}\0${f.key}\0${thumbWidth()}\0${f.etag || ""}`;
 
             return (
               <Show
@@ -226,6 +230,7 @@ export function ObjectBrowser(props: ObjectBrowserProps) {
                       >
                         <img
                           data-thumb-src={src()}
+                          data-thumb-cache-key={cacheKey()}
                           data-thumb-state="loading"
                           alt=""
                         />
@@ -243,6 +248,7 @@ export function ObjectBrowser(props: ObjectBrowserProps) {
                     <Show when={isImg()} fallback={renderFileIcon(f.name)}>
                       <img
                         data-thumb-src={src()}
+                        data-thumb-cache-key={cacheKey()}
                         data-thumb-state="loading"
                         alt=""
                       />

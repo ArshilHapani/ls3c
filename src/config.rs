@@ -109,7 +109,7 @@ impl Config {
         let thumb_concurrency =
             parse_positive_usize(&lookup, "THUMB_CONCURRENCY", 2)?;
         let thumb_fetch_concurrency =
-            parse_positive_usize(&lookup, "THUMB_FETCH_CONCURRENCY", 6)?;
+            parse_positive_usize(&lookup, "THUMB_FETCH_CONCURRENCY", 3)?;
 
         // Embedded metadata cache: on by default, explicit opt-out.
         let cache_enabled = match non_empty(&lookup, "CACHE_ENABLED") {
@@ -373,7 +373,7 @@ mod tests {
         assert!(!cfg.s3_force_path_style);
         assert!(cfg.read_only);
         assert_eq!(cfg.thumb_concurrency, 2);
-        assert_eq!(cfg.thumb_fetch_concurrency, 6);
+        assert_eq!(cfg.thumb_fetch_concurrency, 3);
         // Embedded metadata cache is on by default.
         assert!(cfg.cache_enabled);
         assert_eq!(cfg.cache_path, "ls3c-cache.redb");
