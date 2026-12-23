@@ -37,6 +37,11 @@ pub struct Config {
     pub cache_enabled: bool,
     pub cache_path: String,
     pub cache_ttl_secs: u64,
+    /// Total cap (MiB) for cached thumbnail/image blobs; oldest evicted.
+    pub cache_max_mb: u64,
+    /// Per-object cap (MiB) for caching full image bytes; larger images
+    /// stream uncached. Thumbnails are always cacheable.
+    pub cache_image_max_mb: u64,
     pub auth: AuthConfig,
 }
 
@@ -141,6 +146,10 @@ impl Config {
             None => 60,
         };
 
+        let cache_max_mb = parse_cache_mb(&lookup, "CACHE_MAX_MB", 512)?;
+        let cache_image_max_mb =
+            parse_cache_mb(&lookup, "CACHE_IMAGE_MAX_MB", 25)?;
+
         let auth = parse_auth_config(&lookup)?;
 
         Ok(Self {
@@ -157,8 +166,35 @@ impl Config {
             cache_enabled,
             cache_path,
             cache_ttl_secs,
+            cache_max_mb,
+            cache_image_max_mb,
             auth,
         })
+    }
+}
+
+fn parse_cache_mb<F>(
+    lookup: &F,
+    key: &str,
+    default: u64,
+) -> Result<u64, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match non_empty(lookup, key) {
+        Some(v) => {
+            let parsed: u64 = v.parse().map_err(|e| {
+                AppError::Config(format!("invalid {key} '{v}': {e}"))
+            })?;
+            if parsed == 0 {
+                return Err(AppError::Config(format!(
+                    "{key} must be at least 1 (use CACHE_ENABLED=false to \
+                     disable the cache)"
+                )));
+            }
+            Ok(parsed)
+        }
+        None => Ok(default),
     }
 }
 
@@ -323,6 +359,8 @@ mod tests {
         assert!(cfg.cache_enabled);
         assert_eq!(cfg.cache_path, "ls3c-cache.redb");
         assert_eq!(cfg.cache_ttl_secs, 60);
+        assert_eq!(cfg.cache_max_mb, 512);
+        assert_eq!(cfg.cache_image_max_mb, 25);
         assert!(!cfg.auth.enabled);
         assert_eq!(cfg.auth.session_ttl_days, 30);
         assert_eq!(cfg.auth.cookie_secure, CookieSecure::Auto);
@@ -334,11 +372,24 @@ mod tests {
             ("CACHE_ENABLED", "false"),
             ("CACHE_PATH", "/data/cache.redb"),
             ("CACHE_TTL_SECS", "15"),
+            ("CACHE_MAX_MB", "128"),
+            ("CACHE_IMAGE_MAX_MB", "10"),
         ]))
         .unwrap();
         assert!(!cfg.cache_enabled);
         assert_eq!(cfg.cache_path, "/data/cache.redb");
         assert_eq!(cfg.cache_ttl_secs, 15);
+        assert_eq!(cfg.cache_max_mb, 128);
+        assert_eq!(cfg.cache_image_max_mb, 10);
+    }
+
+    #[test]
+    fn cache_caps_zero_are_rejected() {
+        for key in ["CACHE_MAX_MB", "CACHE_IMAGE_MAX_MB"] {
+            let err =
+                Config::from_lookup(map_lookup(&[(key, "0")])).unwrap_err();
+            assert!(matches!(err, AppError::Config(_)), "{key}");
+        }
     }
 
     #[test]
