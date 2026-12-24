@@ -32,9 +32,9 @@
 
 ## Demo
 
-<video src="assets/ls3c.mp4" controls muted playsinline width="100%"></video>
+<video src="https://xxvhqp2o8x.ufs.sh/f/dgPRuTNGtuq8UtKgzbvMlPLJGibEdVgfSnBH3awZpqKcr50A" controls muted playsinline width="100%"></video>
 
-If your viewer does not render embedded video, [watch the demo directly](assets/ls3c.mp4).
+[Watch Demo](https://xxvhqp2o8x.ufs.sh/f/dgPRuTNGtuq8UtKgzbvMlPLJGibEdVgfSnBH3awZpqKcr50A)
 
 ## Screenshots
 
