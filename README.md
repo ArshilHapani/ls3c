@@ -30,6 +30,12 @@
 - **Mobile-First Dark PWA:** Responsive **Grid**, **Compact**, and **List** views, URL state preservation (`?bucket=...&prefix=...`), in-folder filter, inline text/PDF/media preview, iOS Safari *Add to Home Screen* support, and a full-screen image viewer with compressed `w=1200` preview (+ **Original** toggle), zoom (wheel / pinch / double-tap / buttons / keyboard) with pan, image counter, neighbour preloading, fullscreen, swipe/keyboard navigation, and Web Share / download.
 - **Optional Write Mode:** Set `READ_ONLY=false` to enable file uploads and object deletion directly from the UI.
 
+## Demo
+
+<video src="assets/ls3c.mp4" controls muted playsinline width="100%"></video>
+
+If your viewer does not render embedded video, [watch the demo directly](assets/ls3c.mp4).
+
 ## Screenshots
 
 **Files Grid & Thumbnails**
