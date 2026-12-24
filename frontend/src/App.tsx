@@ -2,8 +2,10 @@ import { Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import {
   IMAGE_EXT,
   UnauthorizedError,
+  deleteFolder,
   deleteObject,
   getAuthStatus,
+  getBucketSummary,
   listBuckets,
   listObjects,
   logout,
@@ -15,7 +17,13 @@ import { LoginView } from "./components/LoginView";
 import { ModalViewer } from "./components/ModalViewer";
 import { ObjectBrowser } from "./components/ObjectBrowser";
 import { collectDroppedEntries, type UploadEntry } from "./lib/upload";
-import type { BucketInfo, ModalState, ObjectItem, ViewMode } from "./types";
+import type {
+  BucketInfo,
+  BucketSummary,
+  ModalState,
+  ObjectItem,
+  ViewMode,
+} from "./types";
 
 export function App() {
   const [authEnabled, setAuthEnabled] = createSignal(false);
@@ -28,6 +36,9 @@ export function App() {
   const [bucket, setBucket] = createSignal<string | null>(null);
   const [prefix, setPrefix] = createSignal("");
   const [buckets, setBuckets] = createSignal<BucketInfo[]>([]);
+  const [bucketSummaries, setBucketSummaries] = createSignal<
+    Record<string, BucketSummary>
+  >({});
   const [folders, setFolders] = createSignal<string[]>([]);
   const [files, setFiles] = createSignal<ObjectItem[]>([]);
   const [nextToken, setNextToken] = createSignal<string | null>(null);
@@ -57,16 +68,39 @@ export function App() {
     else history.pushState(null, "", target);
   };
 
+  let summaryRunId = 0;
+
+  const loadBucketSummaries = async (list: BucketInfo[], runId: number) => {
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(4, list.length) }, async () => {
+      while (idx < list.length) {
+        if (runId !== summaryRunId) return;
+        const b = list[idx++];
+        try {
+          const summary = await getBucketSummary(b.name, handleUnauthorized);
+          if (runId !== summaryRunId) return;
+          setBucketSummaries((prev) => ({ ...prev, [b.name]: summary }));
+        } catch (err) {
+          if (err instanceof UnauthorizedError) return;
+        }
+      }
+    });
+    await Promise.all(workers);
+  };
+
   const openBuckets = async (skipPush = false) => {
+    const runId = ++summaryRunId;
     setBucket(null);
     setPrefix("");
     setFilter("");
     setViewError(null);
+    setBucketSummaries({});
     if (!skipPush) syncUrl(null, "");
     setLoading(true);
     try {
       const list = await listBuckets(handleUnauthorized);
       setBuckets(list);
+      void loadBucketSummaries(list, runId);
     } catch (err) {
       if (!(err instanceof UnauthorizedError)) {
         setViewError(err instanceof Error ? err.message : "Failed to load buckets");
@@ -219,6 +253,22 @@ export function App() {
     }
   };
 
+  const handleDeleteFolder = async (folderPrefix: string) => {
+    const b = bucket();
+    if (!b || readOnly()) return;
+    const name =
+      folderPrefix.slice(prefix().length).replace(/\/$/, "") || folderPrefix;
+    if (!confirm(`Delete folder "${name}" and all its contents?`)) return;
+    try {
+      await deleteFolder(b, folderPrefix, handleUnauthorized);
+      await openFolder(b, prefix(), null, true);
+    } catch (err) {
+      if (!(err instanceof UnauthorizedError)) {
+        alert(err instanceof Error ? err.message : "Delete folder failed");
+      }
+    }
+  };
+
   const stepLightbox = (delta: number) => {
     const m = modal();
     const imgs = visibleImages();
@@ -359,6 +409,7 @@ export function App() {
                   fallback={
                     <BucketGrid
                       buckets={buckets()}
+                      summaries={bucketSummaries()}
                       view={view()}
                       onOpenBucket={(b) => openFolder(b, "")}
                     />
@@ -388,6 +439,7 @@ export function App() {
                       }
                       onOpenMeta={(item) => setModal({ kind: "meta", item })}
                       onDelete={handleDelete}
+                      onDeleteFolder={handleDeleteFolder}
                       onLoadMore={() => {
                         const tok = nextToken();
                         if (tok) openFolder(b(), prefix(), tok, true);

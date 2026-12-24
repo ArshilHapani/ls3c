@@ -74,6 +74,11 @@ pub struct ObjectQuery {
 }
 
 #[derive(Deserialize)]
+pub struct FolderQuery {
+    pub prefix: String,
+}
+
+#[derive(Deserialize)]
 pub struct ThumbQuery {
     pub key: String,
     pub w: Option<u32>,
@@ -270,6 +275,19 @@ pub async fn list_buckets(
     let s3 = require_s3(&state)?;
     let buckets = s3.list_buckets().await?;
     Ok(store_and_return_json(&state, &key, &buckets))
+}
+
+pub async fn get_bucket_summary(
+    State(state): State<AppState>,
+    Path(bucket): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let key = cache::summary_key(&state.cache_scope, &bucket);
+    if let Some(hit) = cached_json(&state, &key) {
+        return Ok(hit);
+    }
+    let s3 = require_s3(&state)?;
+    let summary = s3.bucket_summary(&bucket).await?;
+    Ok(store_and_return_json(&state, &key, &summary))
 }
 
 pub async fn list_objects(
@@ -645,31 +663,40 @@ pub async fn get_thumb(
     }
 }
 
-/// Drop cached listings/metadata affected by a mutation in `bucket`, so the
-/// next browse reflects the change immediately instead of after the TTL.
-fn invalidate_bucket_cache(state: &AppState, bucket: &str, key: &str) {
+/// Drop cached listings, summary, and per-object metadata/blobs affected by
+/// a mutation in `bucket`, so the next browse reflects the change immediately.
+fn invalidate_bucket_keys(state: &AppState, bucket: &str, keys: &[&str]) {
     state.cache.invalidate_prefix(&cache::list_bucket_prefix(
         &state.cache_scope,
         bucket,
     ));
-    state.cache.invalidate_prefix(&cache::meta_key(
-        &state.cache_scope,
-        bucket,
-        key,
-    ));
-    // Drop the object's thumbnail/image blobs across widths and versions.
-    // (Versioned keys would orphan them anyway; explicit removal reclaims
-    // the space immediately.)
-    for kind in ["thumb", "image"] {
-        state
-            .cache
-            .invalidate_blob_prefix(&cache::blob_object_prefix(
-                &state.cache_scope,
-                kind,
-                bucket,
-                key,
-            ));
+    state
+        .cache
+        .invalidate_prefix(&cache::summary_key(&state.cache_scope, bucket));
+    for key in keys {
+        state.cache.invalidate_prefix(&cache::meta_key(
+            &state.cache_scope,
+            bucket,
+            key,
+        ));
+        // Drop the object's thumbnail/image blobs across widths and versions.
+        // (Versioned keys would orphan them anyway; explicit removal reclaims
+        // the space immediately.)
+        for kind in ["thumb", "image"] {
+            state
+                .cache
+                .invalidate_blob_prefix(&cache::blob_object_prefix(
+                    &state.cache_scope,
+                    kind,
+                    bucket,
+                    key,
+                ));
+        }
     }
+}
+
+fn invalidate_bucket_cache(state: &AppState, bucket: &str, key: &str) {
+    invalidate_bucket_keys(state, bucket, &[key]);
 }
 
 pub async fn put_object(
@@ -707,6 +734,26 @@ pub async fn delete_object(
     let s3 = require_s3(&state)?;
     s3.delete_object(&bucket, &query.key).await?;
     invalidate_bucket_cache(&state, &bucket, &query.key);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete_folder(
+    State(state): State<AppState>,
+    Path(bucket): Path<String>,
+    Query(query): Query<FolderQuery>,
+) -> Result<StatusCode, AppError> {
+    if state.config.read_only {
+        return Err(AppError::Forbidden("server is in read-only mode".into()));
+    }
+    let trimmed = query.prefix.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest("missing prefix parameter".into()));
+    }
+    let folder_prefix = format!("{trimmed}/");
+    let s3 = require_s3(&state)?;
+    let deleted = s3.delete_prefix(&bucket, &folder_prefix).await?;
+    let refs: Vec<&str> = deleted.iter().map(String::as_str).collect();
+    invalidate_bucket_keys(&state, &bucket, &refs);
     Ok(StatusCode::NO_CONTENT)
 }
 

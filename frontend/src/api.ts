@@ -1,6 +1,7 @@
 import type {
   AuthStatus,
   BucketInfo,
+  BucketSummary,
   ListObjectsResult,
   ObjectMetadata,
 } from "./types";
@@ -108,6 +109,18 @@ export async function listBuckets(onUnauthorized?: () => void): Promise<BucketIn
   return res.json();
 }
 
+export async function getBucketSummary(
+  bucket: string,
+  onUnauthorized?: () => void
+): Promise<BucketSummary> {
+  const res = await apiFetch(
+    `/api/summary/${encodeURIComponent(bucket)}`,
+    {},
+    onUnauthorized
+  );
+  return res.json();
+}
+
 export async function listObjects(
   bucket: string,
   prefix: string,
@@ -166,6 +179,19 @@ export async function deleteObject(
   const params = new URLSearchParams({ key });
   await apiFetch(
     `/api/object/${encodeURIComponent(bucket)}?${params}`,
+    { method: "DELETE" },
+    onUnauthorized
+  );
+}
+
+export async function deleteFolder(
+  bucket: string,
+  prefix: string,
+  onUnauthorized?: () => void
+): Promise<void> {
+  const params = new URLSearchParams({ prefix });
+  await apiFetch(
+    `/api/folder/${encodeURIComponent(bucket)}?${params}`,
     { method: "DELETE" },
     onUnauthorized
   );

@@ -42,6 +42,7 @@ interface ObjectBrowserProps {
   onOpenDoc: (item: ObjectItem, kind: "pdf" | "text") => void;
   onOpenMeta: (item: ObjectItem) => void;
   onDelete: (item: ObjectItem) => void;
+  onDeleteFolder: (folderPrefix: string) => void;
   onLoadMore: () => void;
 }
 
@@ -139,6 +140,39 @@ export function ObjectBrowser(props: ObjectBrowserProps) {
     </DropdownMenu>
   );
 
+  const renderFolderMenu = (
+    folderPrefix: string,
+    label: string,
+    triggerClass: string
+  ) => (
+    <Show when={!props.readOnly}>
+      <DropdownMenu gutter={6} placement="bottom-end">
+        <DropdownMenu.Trigger
+          class={triggerClass}
+          title="More actions"
+          aria-label={`Actions for folder ${label}`}
+          onClick={(e: MouseEvent) => e.stopPropagation()}
+        >
+          <MoreHorizontal class="btn-icon" />
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            class="file-menu"
+            onClick={(e: MouseEvent) => e.stopPropagation()}
+          >
+            <DropdownMenu.Item
+              class="file-menu-item danger"
+              onSelect={() => props.onDeleteFolder(folderPrefix)}
+            >
+              <Trash2 class="btn-icon" />
+              Delete folder
+            </DropdownMenu.Item>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu>
+    </Show>
+  );
+
   return (
     <Show
       when={props.folders.length > 0 || props.files.length > 0}
@@ -170,6 +204,7 @@ export function ObjectBrowser(props: ObjectBrowserProps) {
                     class="card"
                     onClick={() => props.onOpenFolder(folderPrefix)}
                   >
+                    {renderFolderMenu(folderPrefix, label(), "card-menu-btn")}
                     <div class="thumb-wrap">
                       <div class="icon-badge">
                         <Folder class="svg-icon svg-folder" fill="currentColor" />
@@ -193,6 +228,11 @@ export function ObjectBrowser(props: ObjectBrowserProps) {
                     <div class="list-name">{label()}</div>
                     <div class="list-sub">Folder</div>
                   </div>
+                  {renderFolderMenu(
+                    folderPrefix,
+                    label(),
+                    "card-menu-btn list-menu-btn"
+                  )}
                 </div>
               </Show>
             );
