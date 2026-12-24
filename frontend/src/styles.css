@@ -978,3 +978,56 @@ main {
     display: none;
   }
 }
+
+.bucket-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 14px 18px;
+  margin-bottom: 18px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+
+.bucket-summary-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.bucket-summary-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 24px;
+}
+
+.bucket-summary-stat {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.bucket-summary-label {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.bucket-summary-val {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.bucket-summary-loading {
+  font-size: 0.78rem;
+  color: var(--muted);
+}

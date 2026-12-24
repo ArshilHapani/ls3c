@@ -8,6 +8,7 @@ use aws_sdk_s3::{
     error::SdkError,
     operation::get_object::GetObjectError,
     primitives::ByteStream,
+    types::{Delete, ObjectIdentifier},
 };
 use bytes::Bytes;
 use serde::Serialize;
@@ -23,6 +24,14 @@ pub struct S3Service {
 pub struct BucketInfo {
     pub name: String,
     pub creation_date: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BucketSummary {
+    pub bucket: String,
+    pub object_count: u64,
+    pub total_bytes: i64,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -286,6 +295,134 @@ impl S3Service {
             .await
             .map_err(|e| map_sdk_error("delete_object", e))?;
         Ok(())
+    }
+
+    /// Recursively delete all objects under `prefix` (including any folder
+    /// marker object) in batches of 1000, returning the deleted keys.
+    pub async fn delete_prefix(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let mut keys = Vec::new();
+        let mut token: Option<String> = None;
+
+        loop {
+            let mut req =
+                self.client.list_objects_v2().bucket(bucket).prefix(prefix);
+            if let Some(t) = token.as_deref() {
+                req = req.continuation_token(t);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| map_sdk_error("list_objects_v2", e))?;
+
+            for obj in resp.contents() {
+                if let Some(k) = obj.key() {
+                    keys.push(k.to_string());
+                }
+            }
+
+            if resp.is_truncated() == Some(true) {
+                token = resp.next_continuation_token().map(str::to_string);
+                if token.is_none() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        for chunk in keys.chunks(1000) {
+            let objects: Vec<ObjectIdentifier> = chunk
+                .iter()
+                .map(|k| ObjectIdentifier::builder().key(k).build())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+
+            let delete = Delete::builder()
+                .set_objects(Some(objects))
+                .quiet(true)
+                .build()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+
+            let resp = self
+                .client
+                .delete_objects()
+                .bucket(bucket)
+                .delete(delete)
+                .send()
+                .await
+                .map_err(|e| map_sdk_error("delete_objects", e))?;
+
+            if !resp.errors().is_empty() {
+                let first = &resp.errors()[0];
+                return Err(AppError::S3(format!(
+                    "delete_objects failed for {}: {}",
+                    first.key().unwrap_or("<unknown>"),
+                    first.message().unwrap_or("unknown error")
+                )));
+            }
+        }
+
+        Ok(keys)
+    }
+
+    /// Compute object count and total storage bytes for `bucket` by paginating
+    /// `list_objects_v2` (capped at 100 pages / ~100k objects so huge buckets
+    /// cannot hang the home page).
+    pub async fn bucket_summary(
+        &self,
+        bucket: &str,
+    ) -> Result<BucketSummary, AppError> {
+        const MAX_PAGES: usize = 100;
+        let mut object_count: u64 = 0;
+        let mut total_bytes: i64 = 0;
+        let mut truncated = false;
+        let mut token: Option<String> = None;
+
+        for page in 0..MAX_PAGES {
+            let mut req = self.client.list_objects_v2().bucket(bucket);
+            if let Some(t) = token.as_deref() {
+                req = req.continuation_token(t);
+            }
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| map_sdk_error("list_objects_v2", e))?;
+
+            for obj in resp.contents() {
+                let Some(key) = obj.key() else {
+                    continue;
+                };
+                if key.ends_with('/') && obj.size().unwrap_or(0) == 0 {
+                    continue;
+                }
+                object_count += 1;
+                total_bytes += obj.size().unwrap_or(0);
+            }
+
+            if resp.is_truncated() == Some(true) {
+                if page + 1 >= MAX_PAGES {
+                    truncated = true;
+                    break;
+                }
+                token = resp.next_continuation_token().map(str::to_string);
+                if token.is_none() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        Ok(BucketSummary {
+            bucket: bucket.to_string(),
+            object_count,
+            total_bytes,
+            truncated,
+        })
     }
 
     pub async fn head_object(

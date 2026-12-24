@@ -482,6 +482,10 @@ pub fn buckets_key(scope: &str) -> String {
     format!("v1|{scope}|buckets")
 }
 
+pub fn summary_key(scope: &str, bucket: &str) -> String {
+    format!("v1|{scope}|summary|{bucket}")
+}
+
 pub fn list_key(
     scope: &str,
     bucket: &str,

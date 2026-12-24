@@ -12,6 +12,13 @@ export interface BucketInfo {
   creation_date: string | null;
 }
 
+export interface BucketSummary {
+  bucket: string;
+  object_count: number;
+  total_bytes: number;
+  truncated: boolean;
+}
+
 export interface ObjectItem {
   key: string;
   name: string;

@@ -17,7 +17,7 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     middleware,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use tracing_subscriber::EnvFilter;
 
@@ -111,6 +111,7 @@ pub fn build_router(state: AppState) -> Router {
     let protected = Router::new()
         .route("/api/buckets", get(handlers::list_buckets))
         .route("/api/buckets/{bucket}", get(handlers::list_objects))
+        .route("/api/summary/{bucket}", get(handlers::get_bucket_summary))
         .route(
             "/api/object/{bucket}",
             get(handlers::get_object)
@@ -118,6 +119,7 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(handlers::delete_object)
                 .layer(DefaultBodyLimit::max(100 * 1024 * 1024)),
         )
+        .route("/api/folder/{bucket}", delete(handlers::delete_folder))
         .route("/api/meta/{bucket}", get(handlers::get_meta))
         .route("/api/thumb/{bucket}", get(handlers::get_thumb))
         .route_layer(middleware::from_fn_with_state(
@@ -344,6 +346,7 @@ mod tests {
         assert_eq!(post_res.status(), StatusCode::FORBIDDEN);
 
         let del_res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("DELETE")
@@ -354,5 +357,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_res.status(), StatusCode::FORBIDDEN);
+
+        let del_folder_res = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/folder/mybucket?prefix=test/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_folder_res.status(), StatusCode::FORBIDDEN);
     }
 }
