@@ -244,14 +244,16 @@ export function ObjectBrowser(props: ObjectBrowserProps) {
             const isImg = () => IMAGE_EXT.test(f.name);
             const metaText = () =>
               `${fmtBytes(f.size)} · ${fmtDate(f.last_modified)}`;
+            const version = () =>
+              f.etag || `${f.last_modified || ""}:${f.size}`;
             const src = () =>
               /\.svg$/i.test(f.name)
                 ? objectUrl(props.bucket, f.key)
-                : thumbUrl(props.bucket, f.key, thumbWidth());
+                : thumbUrl(props.bucket, f.key, thumbWidth(), version());
             const cacheKey = () =>
               /\.svg$/i.test(f.name)
                 ? ""
-                : `${props.bucket}\0${f.key}\0${thumbWidth()}\0${f.etag || ""}`;
+                : `${props.bucket}\0${f.key}\0${thumbWidth()}\0${version()}`;
 
             return (
               <Show

@@ -9,18 +9,27 @@ let queue: HTMLImageElement[] = [];
 let observer: IntersectionObserver | null = null;
 const activeObjectUrls = new Set<string>();
 
-function revokeActiveUrls(): void {
+function revokeActiveUrls(keep?: Set<string>): void {
   for (const url of activeObjectUrls) {
+    if (keep?.has(url)) continue;
     URL.revokeObjectURL(url);
+    activeObjectUrls.delete(url);
   }
-  activeObjectUrls.clear();
+}
+
+function isLoadedForCurrentSrc(img: HTMLImageElement): boolean {
+  return (
+    img.dataset.thumbLoaded === "1" &&
+    Boolean(img.dataset.thumbSrc) &&
+    img.dataset.thumbLoadedSrc === img.dataset.thumbSrc
+  );
 }
 
 function pump(gen: number): void {
   if (gen !== generation) return;
   while (active < MAX_CONCURRENT && queue.length > 0) {
     const img = queue.shift()!;
-    if (!img.isConnected || img.dataset.thumbLoaded === "1") continue;
+    if (!img.isConnected || isLoadedForCurrentSrc(img)) continue;
     void startLoad(img, gen);
   }
 }
@@ -51,10 +60,16 @@ async function startLoad(img: HTMLImageElement, gen: number): Promise<void> {
       finish();
       return;
     }
+    const prevSrc = img.src;
     const objUrl = URL.createObjectURL(blob);
     activeObjectUrls.add(objUrl);
     img.onload = () => {
+      if (prevSrc && activeObjectUrls.has(prevSrc) && prevSrc !== objUrl) {
+        URL.revokeObjectURL(prevSrc);
+        activeObjectUrls.delete(prevSrc);
+      }
       img.dataset.thumbLoaded = "1";
+      img.dataset.thumbLoadedSrc = url;
       img.dataset.thumbState = "loaded";
       img.parentElement?.classList.remove("is-loading");
       finish();
@@ -120,7 +135,7 @@ function enqueue(img: HTMLImageElement, gen: number): void {
   pump(gen);
 }
 
-export function resetThumbQueue(): void {
+function resetPendingQueue(): void {
   generation += 1;
   active = 0;
   queue = [];
@@ -128,17 +143,39 @@ export function resetThumbQueue(): void {
     observer.disconnect();
     observer = null;
   }
+}
+
+export function resetThumbQueue(): void {
+  resetPendingQueue();
   revokeActiveUrls();
 }
 
 export function observeThumbnails(container: HTMLElement): void {
-  resetThumbQueue();
+  resetPendingQueue();
   const gen = generation;
   const imgs = Array.from(container.querySelectorAll<HTMLImageElement>("img[data-thumb-src]"));
-  if (!imgs.length) return;
+  const keptUrls = new Set<string>();
+  const toObserve: HTMLImageElement[] = [];
+
+  for (const img of imgs) {
+    if (isLoadedForCurrentSrc(img)) {
+      if (img.src) keptUrls.add(img.src);
+      continue;
+    }
+    delete img.dataset.thumbLoaded;
+    delete img.dataset.thumbLoadedSrc;
+    delete img.dataset.thumbQueued;
+    delete img.dataset.thumbAttempt;
+    img.dataset.thumbState = "loading";
+    img.parentElement?.classList.add("is-loading");
+    toObserve.push(img);
+  }
+
+  revokeActiveUrls(keptUrls);
+  if (!toObserve.length) return;
 
   if (!("IntersectionObserver" in window)) {
-    imgs.forEach((img) => enqueue(img, gen));
+    toObserve.forEach((img) => enqueue(img, gen));
     return;
   }
 
@@ -154,5 +191,5 @@ export function observeThumbnails(container: HTMLElement): void {
     },
     { rootMargin: "300px" }
   );
-  imgs.forEach((img) => observer!.observe(img));
+  toObserve.forEach((img) => observer!.observe(img));
 }

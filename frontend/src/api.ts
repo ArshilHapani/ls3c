@@ -47,8 +47,14 @@ export function objectUrl(bucket: string, key: string, download = false): string
   return `/api/object/${encodeURIComponent(bucket)}?${p}`;
 }
 
-export function thumbUrl(bucket: string, key: string, w = 400): string {
+export function thumbUrl(
+  bucket: string,
+  key: string,
+  w = 400,
+  v?: string
+): string {
   const p = new URLSearchParams({ key, w: String(w) });
+  if (v) p.set("v", v);
   return `/api/thumb/${encodeURIComponent(bucket)}?${p}`;
 }
 
