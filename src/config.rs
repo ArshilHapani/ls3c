@@ -44,6 +44,11 @@ pub struct Config {
     pub cache_ttl_secs: u64,
     /// Total cap (MiB) for cached thumbnail/image blobs; oldest evicted.
     pub cache_max_mb: u64,
+    /// Cap (MiB) for redb's in-memory page cache.
+    pub cache_mem_mb: usize,
+    /// Seconds of inactivity before unloading the in-memory redb cache handle
+    /// and purging freed heap pages (`0` disables idle unloading).
+    pub cache_idle_unload_secs: u64,
     /// Per-object cap (MiB) for caching full image bytes; larger images
     /// stream uncached. Thumbnails are always cacheable.
     pub cache_image_max_mb: u64,
@@ -140,6 +145,16 @@ impl Config {
         };
 
         let cache_max_mb = parse_cache_mb(&lookup, "CACHE_MAX_MB", 512)?;
+        let cache_mem_mb = parse_positive_usize(&lookup, "CACHE_MEM_MB", 32)?;
+        let cache_idle_unload_secs =
+            match non_empty(&lookup, "CACHE_IDLE_UNLOAD_SECS") {
+                Some(v) => v.parse::<u64>().map_err(|e| {
+                    AppError::Config(format!(
+                        "invalid CACHE_IDLE_UNLOAD_SECS '{v}': {e}"
+                    ))
+                })?,
+                None => 120,
+            };
         let cache_image_max_mb =
             parse_cache_mb(&lookup, "CACHE_IMAGE_MAX_MB", 25)?;
 
@@ -161,6 +176,8 @@ impl Config {
             cache_path,
             cache_ttl_secs,
             cache_max_mb,
+            cache_mem_mb,
+            cache_idle_unload_secs,
             cache_image_max_mb,
             auth,
         })
@@ -379,6 +396,8 @@ mod tests {
         assert_eq!(cfg.cache_path, "ls3c-cache.redb");
         assert_eq!(cfg.cache_ttl_secs, 60);
         assert_eq!(cfg.cache_max_mb, 512);
+        assert_eq!(cfg.cache_mem_mb, 32);
+        assert_eq!(cfg.cache_idle_unload_secs, 120);
         assert_eq!(cfg.cache_image_max_mb, 25);
         assert!(!cfg.auth.enabled);
         assert_eq!(cfg.auth.session_ttl_days, 30);
@@ -408,6 +427,8 @@ mod tests {
             ("CACHE_PATH", "/data/cache.redb"),
             ("CACHE_TTL_SECS", "15"),
             ("CACHE_MAX_MB", "128"),
+            ("CACHE_MEM_MB", "64"),
+            ("CACHE_IDLE_UNLOAD_SECS", "0"),
             ("CACHE_IMAGE_MAX_MB", "10"),
         ]))
         .unwrap();
@@ -415,7 +436,16 @@ mod tests {
         assert_eq!(cfg.cache_path, "/data/cache.redb");
         assert_eq!(cfg.cache_ttl_secs, 15);
         assert_eq!(cfg.cache_max_mb, 128);
+        assert_eq!(cfg.cache_mem_mb, 64);
+        assert_eq!(cfg.cache_idle_unload_secs, 0);
         assert_eq!(cfg.cache_image_max_mb, 10);
+    }
+
+    #[test]
+    fn cache_mem_mb_zero_is_rejected() {
+        let err = Config::from_lookup(map_lookup(&[("CACHE_MEM_MB", "0")]))
+            .unwrap_err();
+        assert!(matches!(err, AppError::Config(_)));
     }
 
     #[test]

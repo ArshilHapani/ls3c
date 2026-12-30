@@ -99,20 +99,22 @@ export function ModalViewer(props: ModalViewerProps) {
       setPreviewError(false);
       setPreviewAttempt(0);
       setOrigState(keepRaw ? "loaded" : "idle");
+      const version = item.etag || `${item.last_modified || ""}:${item.size}`;
       setImgSrc(
         keepRaw
           ? objectUrl(props.bucket, item.key)
-          : thumbUrl(props.bucket, item.key, 1200)
+          : thumbUrl(props.bucket, item.key, 1200, version)
       );
       // Preload neighbours
       [-1, 1].forEach((d) => {
         if (props.images.length <= 1) return;
         const n = props.images[(m.index + d + props.images.length) % props.images.length];
         if (!n || n.key === item.key) return;
+        const nVer = n.etag || `${n.last_modified || ""}:${n.size}`;
         const img = new Image();
         img.src = /\.(gif|svg)$/i.test(n.name)
           ? objectUrl(props.bucket, n.key)
-          : thumbUrl(props.bucket, n.key, 1200);
+          : thumbUrl(props.bucket, n.key, 1200, nVer);
       });
     } else if (m.kind === "doc" && m.docKind === "text") {
       setDocLoading(true);

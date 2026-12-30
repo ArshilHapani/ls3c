@@ -27,6 +27,7 @@ use crate::{
     cache::{self, CacheStore},
     config::Config,
     error::AppError,
+    memory,
     s3::{BucketInfo, GetObjectOutcome, S3Service},
     thumb::{ThumbMeta, ThumbOutcome, ThumbService, etag_matches},
 };
@@ -355,7 +356,7 @@ pub async fn get_object(
         );
         if let Some(hit) = state.cache.get_blob(&blob_key) {
             return blob_response(
-                hit.bytes,
+                Bytes::from(hit.bytes),
                 &hit.content_type,
                 hit.etag.or(meta.etag.clone()),
                 range,
@@ -402,7 +403,7 @@ pub async fn get_object(
                     );
                 }
                 blob_response(
-                    collected.to_vec(),
+                    collected,
                     &content_type,
                     etag.or(meta.etag.clone()),
                     range,
@@ -488,7 +489,7 @@ fn download_disposition(key: &str) -> String {
 /// by slicing. Unparseable or multi-range headers fall back to a full 200
 /// (valid HTTP behaviour); unsatisfiable ranges return 416.
 fn blob_response(
-    bytes: Vec<u8>,
+    bytes: Bytes,
     content_type: &str,
     etag: Option<String>,
     range: Option<&str>,
@@ -502,7 +503,7 @@ fn blob_response(
                 .ok_or(AppError::RangeNotSatisfiable)?;
             (
                 StatusCode::PARTIAL_CONTENT,
-                bytes[start as usize..=end as usize].to_vec(),
+                bytes.slice(start as usize..=end as usize),
                 Some(format!("bytes {start}-{end}/{total}")),
             )
         }
@@ -714,8 +715,12 @@ pub async fn put_object(
     }
     let s3 = require_s3(&state)?;
     let content_type = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let body_len = body.len();
     s3.put_object(&bucket, &query.key, content_type, body)
         .await?;
+    if body_len >= 4 * 1024 * 1024 {
+        memory::reclaim_heap_memory();
+    }
     invalidate_bucket_cache(&state, &bucket, &query.key);
     Ok(StatusCode::CREATED)
 }

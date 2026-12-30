@@ -3,8 +3,14 @@ mod cache;
 mod config;
 mod error;
 mod handlers;
+mod memory;
 mod s3;
 mod thumb;
+
+use mimalloc::MiMalloc;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 use std::{
     io::{Read, Write},
@@ -60,6 +66,12 @@ async fn main() {
 
     let s3 = S3Service::from_config(&cfg).await;
     let cache = build_cache(&cfg);
+    if cfg.cache_enabled && cfg.cache_idle_unload_secs > 0 {
+        tokio::spawn(memory::run_idle_reclaimer(
+            Arc::clone(&cache),
+            cfg.cache_idle_unload_secs,
+        ));
+    }
     let state = AppState {
         config: Arc::clone(&cfg),
         s3: Some(s3),
@@ -84,6 +96,8 @@ async fn main() {
         static_creds = cfg.s3_access_key.is_some(),
         auth_enabled = cfg.auth.enabled,
         cache_enabled = cfg.cache_enabled,
+        cache_mem_mb = cfg.cache_mem_mb,
+        cache_idle_unload_secs = cfg.cache_idle_unload_secs,
         "starting ls3c server"
     );
 
@@ -221,6 +235,8 @@ mod tests {
             cache_path: "ls3c-cache.redb".into(),
             cache_ttl_secs: 60,
             cache_max_mb: 512,
+            cache_mem_mb: 32,
+            cache_idle_unload_secs: 120,
             cache_image_max_mb: 25,
             auth: AuthConfig {
                 enabled: auth_enabled,

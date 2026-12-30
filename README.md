@@ -151,6 +151,8 @@ single-binary client).
 | `CACHE_PATH` | `ls3c-cache.redb` | Cache file path (Docker Compose sets `/data/ls3c-cache.redb` on a named volume) |
 | `CACHE_TTL_SECS` | `60` | Seconds a cached metadata response stays fresh |
 | `CACHE_MAX_MB` | `512` | Total cap (MiB) for cached thumbnail/image blobs; oldest entries are evicted first |
+| `CACHE_MEM_MB` | `32` | Cap (MiB) for `redb`'s in-memory page cache (previously defaulted to 1 GiB) |
+| `CACHE_IDLE_UNLOAD_SECS` | `120` | Seconds of inactivity before unloading the in-memory `redb` cache handle and returning freed heap memory to the OS (`0` disables idle unloading) |
 | `CACHE_IMAGE_MAX_MB` | `25` | Per-image cap (MiB) for caching full image bytes; larger images stream uncached (thumbnails are always cacheable) |
 
 What is cached: the bucket list, object listings (per bucket/prefix/
