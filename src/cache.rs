@@ -196,10 +196,7 @@ fn open_database(
 ) -> Result<Database, String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "cannot create cache directory {}: {e}",
-                parent.display()
-            )
+            format!("cannot create cache directory {}: {e}", parent.display())
         })?;
     }
     let mut builder = Database::builder();
