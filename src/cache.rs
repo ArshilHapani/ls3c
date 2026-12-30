@@ -16,9 +16,12 @@
 //! cache miss so requests always fall back to live S3 calls.
 
 use std::{
-    path::Path,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use redb::{
@@ -90,6 +93,11 @@ pub trait CacheStore: Send + Sync {
     /// Remove every blob whose key starts with `prefix` (one object's
     /// thumbnails/images across widths and versions).
     fn invalidate_blob_prefix(&self, _prefix: &str) {}
+    /// Unload in-memory cache state if idle for at least `idle_for`.
+    /// Returns `true` if resources were released.
+    fn reclaim_if_idle(&self, _idle_for: Duration) -> bool {
+        false
+    }
 }
 
 /// No-op adapter: caching disabled, every lookup is a miss.
@@ -111,88 +119,155 @@ impl CacheStore for DisabledCache {
 
 /// Embedded [redb](https://docs.rs/redb) adapter: a single pure-Rust file,
 /// no external database process.
+///
+/// The in-memory page cache is explicitly bounded via `cache_mem_bytes`, and
+/// the `Database` handle can be dropped after an idle period (and lazily
+/// reopened on the next request) so cached pages are returned to the OS.
 pub struct RedbCache {
-    db: Database,
+    path: PathBuf,
     /// Total byte cap for blob entries; oldest entries are evicted first.
     max_blob_bytes: u64,
+    /// Byte cap for redb's in-memory page cache.
+    cache_mem_bytes: usize,
+    db: RwLock<Option<Database>>,
+    last_access_secs: AtomicU64,
 }
 
 impl RedbCache {
-    pub fn open(path: &Path, max_blob_bytes: u64) -> Result<Self, String> {
-        if let Some(parent) =
-            path.parent().filter(|p| !p.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "cannot create cache directory {}: {e}",
-                    parent.display()
-                )
-            })?;
-        }
-        let db = Database::create(path).map_err(|e| {
-            format!("cannot open cache file {}: {e}", path.display())
-        })?;
-        // Create the table up front so read transactions never fail with
-        // "table does not exist" on a fresh cache file.
-        let write_txn = db
-            .begin_write()
-            .map_err(|e| format!("cannot initialise cache: {e}"))?;
-        write_txn
-            .open_table(CACHE_TABLE)
-            .map_err(|e| format!("cannot initialise cache table: {e}"))?;
-        write_txn
-            .open_table(BLOB_TABLE)
-            .map_err(|e| format!("cannot initialise blob table: {e}"))?;
-        write_txn
-            .open_table(BLOB_META_TABLE)
-            .map_err(|e| format!("cannot initialise blob meta table: {e}"))?;
-        write_txn
-            .commit()
-            .map_err(|e| format!("cannot initialise cache: {e}"))?;
-        Ok(Self { db, max_blob_bytes })
+    pub fn open(
+        path: &Path,
+        max_blob_bytes: u64,
+        cache_mem_bytes: usize,
+    ) -> Result<Self, String> {
+        let db = open_database(path, cache_mem_bytes)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            max_blob_bytes,
+            cache_mem_bytes,
+            db: RwLock::new(Some(db)),
+            last_access_secs: AtomicU64::new(unix_now()),
+        })
     }
+
+    fn touch(&self) {
+        self.last_access_secs.store(unix_now(), Ordering::Relaxed);
+    }
+
+    fn with_db<R>(&self, f: impl FnOnce(&Database) -> R) -> Option<R> {
+        self.touch();
+
+        // Fast path: database is already open.
+        {
+            let guard = self.db.read().ok()?;
+            if let Some(db) = guard.as_ref() {
+                return Some(f(db));
+            }
+        }
+
+        // Slow path: database was unloaded while idle; reopen lazily.
+        let mut guard = self.db.write().ok()?;
+        if guard.is_none() {
+            match open_database(&self.path, self.cache_mem_bytes) {
+                Ok(db) => {
+                    tracing::debug!(
+                        path = %self.path.display(),
+                        cache_mem_bytes = self.cache_mem_bytes,
+                        "reopened redb cache after idle unload"
+                    );
+                    *guard = Some(db);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        path = %self.path.display(),
+                        "failed to reopen idle-unloaded redb cache; treating as miss"
+                    );
+                    return None;
+                }
+            }
+        }
+        guard.as_ref().map(f)
+    }
+}
+
+fn open_database(
+    path: &Path,
+    cache_mem_bytes: usize,
+) -> Result<Database, String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "cannot create cache directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    let mut builder = Database::builder();
+    builder.set_cache_size(cache_mem_bytes);
+    let db = builder.create(path).map_err(|e| {
+        format!("cannot open cache file {}: {e}", path.display())
+    })?;
+    // Create the tables up front so read transactions never fail with
+    // "table does not exist" on a fresh cache file.
+    let write_txn = db
+        .begin_write()
+        .map_err(|e| format!("cannot initialise cache: {e}"))?;
+    write_txn
+        .open_table(CACHE_TABLE)
+        .map_err(|e| format!("cannot initialise cache table: {e}"))?;
+    write_txn
+        .open_table(BLOB_TABLE)
+        .map_err(|e| format!("cannot initialise blob table: {e}"))?;
+    write_txn
+        .open_table(BLOB_META_TABLE)
+        .map_err(|e| format!("cannot initialise blob meta table: {e}"))?;
+    write_txn
+        .commit()
+        .map_err(|e| format!("cannot initialise cache: {e}"))?;
+    Ok(db)
 }
 
 impl CacheStore for RedbCache {
     fn get(&self, key: &str) -> Option<Vec<u8>> {
-        let read_txn = match self.db.begin_read() {
-            Ok(txn) => txn,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "cache read failed; treating as miss"
-                );
-                return None;
+        self.with_db(|db| {
+            let read_txn = match db.begin_read() {
+                Ok(txn) => txn,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "cache read failed; treating as miss"
+                    );
+                    return None;
+                }
+            };
+            let table = match read_txn.open_table(CACHE_TABLE) {
+                Ok(table) => table,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "cache table open failed; treating as miss"
+                    );
+                    return None;
+                }
+            };
+            match table.get(key) {
+                Ok(Some(guard)) => decode_entry(guard.value()),
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "cache get failed; treating as miss"
+                    );
+                    None
+                }
             }
-        };
-        let table = match read_txn.open_table(CACHE_TABLE) {
-            Ok(table) => table,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "cache table open failed; treating as miss"
-                );
-                return None;
-            }
-        };
-        match table.get(key) {
-            Ok(Some(guard)) => decode_entry(guard.value()),
-            Ok(None) => None,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "cache get failed; treating as miss"
-                );
-                None
-            }
-        }
+        })?
     }
 
     fn put(&self, key: &str, value: &[u8], ttl_secs: u64) {
         let entry = encode_entry(value, ttl_secs);
-        let result = (|| -> Result<(), String> {
-            let mut write_txn =
-                self.db.begin_write().map_err(|e| e.to_string())?;
+        let Some(result) = self.with_db(|db| -> Result<(), String> {
+            let mut write_txn = db.begin_write().map_err(|e| e.to_string())?;
             // This is a cache, not a source of truth: skip fsync so writes
             // stay cheap. A crash may lose recent entries, which only costs
             // a live S3 call on the next request.
@@ -206,7 +281,9 @@ impl CacheStore for RedbCache {
                     .map_err(|e| e.to_string())?;
             }
             write_txn.commit().map_err(|e| e.to_string())
-        })();
+        }) else {
+            return;
+        };
         if let Err(e) = result {
             tracing::warn!(
                 error = %e,
@@ -216,9 +293,8 @@ impl CacheStore for RedbCache {
     }
 
     fn invalidate_prefix(&self, prefix: &str) {
-        let result = (|| -> Result<(), String> {
-            let mut write_txn =
-                self.db.begin_write().map_err(|e| e.to_string())?;
+        let Some(result) = self.with_db(|db| -> Result<(), String> {
+            let mut write_txn = db.begin_write().map_err(|e| e.to_string())?;
             let _ = write_txn.set_durability(Durability::None);
             {
                 let mut table = write_txn
@@ -236,7 +312,9 @@ impl CacheStore for RedbCache {
                 }
             }
             write_txn.commit().map_err(|e| e.to_string())
-        })();
+        }) else {
+            return;
+        };
         if let Err(e) = result {
             tracing::warn!(
                 error = %e,
@@ -250,17 +328,20 @@ impl CacheStore for RedbCache {
     }
 
     fn get_blob(&self, key: &str) -> Option<CachedBlob> {
-        let read_txn = self.db.begin_read().ok()?;
-        let meta_table = read_txn.open_table(BLOB_META_TABLE).ok()?;
-        let meta_guard = meta_table.get(key).ok()??;
-        let meta: BlobMeta = serde_json::from_slice(meta_guard.value()).ok()?;
-        let blob_table = read_txn.open_table(BLOB_TABLE).ok()?;
-        let guard = blob_table.get(key).ok()??;
-        Some(CachedBlob {
-            bytes: guard.value().to_vec(),
-            content_type: meta.content_type,
-            etag: meta.etag,
-        })
+        self.with_db(|db| {
+            let read_txn = db.begin_read().ok()?;
+            let meta_table = read_txn.open_table(BLOB_META_TABLE).ok()?;
+            let meta_guard = meta_table.get(key).ok()??;
+            let meta: BlobMeta =
+                serde_json::from_slice(meta_guard.value()).ok()?;
+            let blob_table = read_txn.open_table(BLOB_TABLE).ok()?;
+            let guard = blob_table.get(key).ok()??;
+            Some(CachedBlob {
+                bytes: guard.value().to_vec(),
+                content_type: meta.content_type,
+                etag: meta.etag,
+            })
+        })?
     }
 
     fn put_blob(
@@ -287,9 +368,8 @@ impl CacheStore for RedbCache {
         let Ok(meta_raw) = serde_json::to_vec(&meta) else {
             return;
         };
-        let result = (|| -> Result<(), String> {
-            let mut write_txn =
-                self.db.begin_write().map_err(|e| e.to_string())?;
+        let Some(result) = self.with_db(|db| -> Result<(), String> {
+            let mut write_txn = db.begin_write().map_err(|e| e.to_string())?;
             let _ = write_txn.set_durability(Durability::None);
             {
                 let mut blobs = write_txn
@@ -310,7 +390,9 @@ impl CacheStore for RedbCache {
                 )?;
             }
             write_txn.commit().map_err(|e| e.to_string())
-        })();
+        }) else {
+            return;
+        };
         if let Err(e) = result {
             tracing::warn!(
                 error = %e,
@@ -320,9 +402,8 @@ impl CacheStore for RedbCache {
     }
 
     fn invalidate_blob_prefix(&self, prefix: &str) {
-        let result = (|| -> Result<(), String> {
-            let mut write_txn =
-                self.db.begin_write().map_err(|e| e.to_string())?;
+        let Some(result) = self.with_db(|db| -> Result<(), String> {
+            let mut write_txn = db.begin_write().map_err(|e| e.to_string())?;
             let _ = write_txn.set_durability(Durability::None);
             {
                 let mut blobs = write_txn
@@ -344,7 +425,9 @@ impl CacheStore for RedbCache {
                 }
             }
             write_txn.commit().map_err(|e| e.to_string())
-        })();
+        }) else {
+            return;
+        };
         if let Err(e) = result {
             tracing::warn!(
                 error = %e,
@@ -352,6 +435,28 @@ impl CacheStore for RedbCache {
                  stale entries unreachable"
             );
         }
+    }
+
+    fn reclaim_if_idle(&self, idle_for: Duration) -> bool {
+        let now = unix_now();
+        let last = self.last_access_secs.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < idle_for.as_secs() {
+            return false;
+        }
+        let Ok(mut guard) = self.db.write() else {
+            return false;
+        };
+        // Re-check under the write lock in case a request arrived while waiting.
+        let now = unix_now();
+        let last = self.last_access_secs.load(Ordering::Relaxed);
+        if guard.is_none() || now.saturating_sub(last) < idle_for.as_secs() {
+            return false;
+        }
+        let dropped = guard.take();
+        drop(guard);
+        // Drop the Database outside the lock so redb frees its page cache.
+        drop(dropped);
+        true
     }
 }
 
@@ -412,12 +517,15 @@ pub fn build_cache(cfg: &Config) -> Arc<dyn CacheStore> {
     match RedbCache::open(
         Path::new(&cfg.cache_path),
         cfg.cache_max_mb.saturating_mul(1024 * 1024),
+        cfg.cache_mem_mb.saturating_mul(1024 * 1024),
     ) {
         Ok(cache) => {
             tracing::info!(
                 path = %cfg.cache_path,
                 ttl_secs = cfg.cache_ttl_secs,
                 blob_max_mb = cfg.cache_max_mb,
+                cache_mem_mb = cfg.cache_mem_mb,
+                cache_idle_unload_secs = cfg.cache_idle_unload_secs,
                 image_max_mb = cfg.cache_image_max_mb,
                 "embedded redb metadata cache enabled"
             );
@@ -590,10 +698,12 @@ mod tests {
         path
     }
 
+    const TEST_MEM_CAP: usize = 4 * 1024 * 1024;
+
     #[test]
     fn redb_put_get_round_trip() {
         let path = temp_cache_path("round-trip");
-        let cache = RedbCache::open(&path, 1024 * 1024).unwrap();
+        let cache = RedbCache::open(&path, 1024 * 1024, TEST_MEM_CAP).unwrap();
         assert!(cache.enabled());
         assert!(cache.get("missing").is_none());
         cache.put("k1", br#"{"ok":true}"#, 60);
@@ -602,9 +712,35 @@ mod tests {
     }
 
     #[test]
+    fn redb_unloads_when_idle_and_reopens_lazily() {
+        let path = temp_cache_path("idle-unload");
+        let cache = RedbCache::open(&path, 1024 * 1024, TEST_MEM_CAP).unwrap();
+        cache.put("k1", br#"{"ok":true}"#, 60);
+        cache.put_blob("b1", "image/jpeg", Some("\"e1\""), b"img-bytes");
+
+        // Freshly accessed: should not unload for a 60s threshold.
+        assert!(!cache.reclaim_if_idle(Duration::from_secs(60)));
+
+        // Backdate last access so idle threshold is exceeded.
+        cache
+            .last_access_secs
+            .store(unix_now().saturating_sub(120), Ordering::Relaxed);
+        assert!(cache.reclaim_if_idle(Duration::from_secs(60)));
+        // Already unloaded: calling again is a no-op returning false.
+        assert!(!cache.reclaim_if_idle(Duration::from_secs(60)));
+        assert!(cache.db.read().unwrap().is_none());
+
+        // Subsequent reads transparently reopen the database with persisted data.
+        assert_eq!(cache.get("k1").unwrap(), br#"{"ok":true}"#.to_vec());
+        assert_eq!(cache.get_blob("b1").unwrap().bytes, b"img-bytes".to_vec());
+        assert!(cache.db.read().unwrap().is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn expired_entries_are_misses() {
         let path = temp_cache_path("expiry");
-        let cache = RedbCache::open(&path, 1024 * 1024).unwrap();
+        let cache = RedbCache::open(&path, 1024 * 1024, TEST_MEM_CAP).unwrap();
         cache.put("k1", b"{}", 0);
         assert!(cache.get("k1").is_none());
         let _ = std::fs::remove_file(&path);
@@ -613,7 +749,7 @@ mod tests {
     #[test]
     fn invalidate_prefix_removes_only_matching_bucket() {
         let path = temp_cache_path("invalidate");
-        let cache = RedbCache::open(&path, 1024 * 1024).unwrap();
+        let cache = RedbCache::open(&path, 1024 * 1024, TEST_MEM_CAP).unwrap();
         let scope = "scope1";
         cache.put(&list_key(scope, "media", "", None), b"{}", 60);
         cache.put(&list_key(scope, "media", "photos/", None), b"{}", 60);
@@ -661,7 +797,7 @@ mod tests {
     #[test]
     fn blob_round_trip_preserves_content_type_and_etag() {
         let path = temp_cache_path("blob-round-trip");
-        let cache = RedbCache::open(&path, 1024 * 1024).unwrap();
+        let cache = RedbCache::open(&path, 1024 * 1024, TEST_MEM_CAP).unwrap();
         let key = blob_key(
             "s",
             "thumb",
@@ -714,7 +850,7 @@ mod tests {
     fn blob_eviction_drops_oldest_over_cap() {
         let path = temp_cache_path("blob-eviction");
         // Cap fits two 400-byte blobs, not three.
-        let cache = RedbCache::open(&path, 1000).unwrap();
+        let cache = RedbCache::open(&path, 1000, TEST_MEM_CAP).unwrap();
         let v = object_version(Some("e"), None, None);
         let k = |name: &str| blob_key("s", "thumb", "media", name, &v, "400");
         cache.put_blob(&k("a.jpg"), "image/jpeg", None, &[1u8; 400]);
@@ -739,7 +875,7 @@ mod tests {
     #[test]
     fn invalidate_blob_prefix_drops_only_that_object() {
         let path = temp_cache_path("blob-invalidate");
-        let cache = RedbCache::open(&path, 1024 * 1024).unwrap();
+        let cache = RedbCache::open(&path, 1024 * 1024, TEST_MEM_CAP).unwrap();
         let v = object_version(Some("e1"), None, None);
         let thumb_a = blob_key("s", "thumb", "media", "a.jpg", &v, "400");
         let image_a = blob_key("s", "image", "media", "a.jpg", &v, "orig");
